@@ -45,6 +45,28 @@ final class CustomReminderStore {
         save()
     }
 
+    func setOccurrenceCompleted(reminderID: UUID, occurrenceDateKey: String, completed: Bool) {
+        guard let idx = reminders.firstIndex(where: { $0.id == reminderID }) else { return }
+        if completed {
+            reminders[idx].completedOccurrenceKeys.insert(occurrenceDateKey)
+        } else {
+            reminders[idx].completedOccurrenceKeys.remove(occurrenceDateKey)
+        }
+        save()
+    }
+
+    func setEnabled(reminderID: UUID, isEnabled: Bool) {
+        guard let idx = reminders.firstIndex(where: { $0.id == reminderID }) else { return }
+        reminders[idx].isEnabled = isEnabled
+        save()
+    }
+
+    func clearCompletedOccurrences(reminderID: UUID) {
+        guard let idx = reminders.firstIndex(where: { $0.id == reminderID }) else { return }
+        reminders[idx].completedOccurrenceKeys.removeAll()
+        save()
+    }
+
     private func load() {
         guard let data = try? Data(contentsOf: fileURL) else {
             reminders = []

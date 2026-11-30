@@ -6,6 +6,7 @@ struct DayDetailView: View {
     @Bindable var calendarVM: CalendarViewModel
     @State private var showingNewEventSheet = false
     @State private var showingNewReminderSheet = false
+    @State private var showingReminderManager = false
     @State private var editingCustomReminder: CustomReminder?
     @State private var isAlmanacExpanded = false
 
@@ -31,6 +32,9 @@ struct DayDetailView: View {
         }
         .sheet(item: $editingCustomReminder) { reminder in
             QuickNewReminderSheet(calendarVM: calendarVM, editingReminder: reminder)
+        }
+        .sheet(isPresented: $showingReminderManager) {
+            ReminderManagerSheet(calendarVM: calendarVM)
         }
     }
 
@@ -66,33 +70,55 @@ struct DayDetailView: View {
 
             Spacer()
 
-            VStack(alignment: .trailing, spacing: 4) {
+            VStack(alignment: .trailing, spacing: 5) {
                 Text(shortGregorianTitle(calendarVM.selectedDate))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                Menu {
+                HStack(spacing: 6) {
                     Button {
-                        showingNewEventSheet = true
+                        showingReminderManager = true
                     } label: {
-                        Label("新建日历日程…", systemImage: "calendar.badge.plus")
+                        let totalCount = calendarVM.customReminderStore.reminders.count
+                        Label(totalCount > 0 ? "管理(\(totalCount))" : "管理", systemImage: "list.bullet.rectangle")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.primary)
                     }
-                    Button {
-                        showingNewReminderSheet = true
+                    .buttonStyle(.plain)
+                    .help("查看、恢复或管理全部提醒事项")
+
+                    Menu {
+                        Button {
+                            showingNewEventSheet = true
+                        } label: {
+                            Label("新建日历日程…", systemImage: "calendar.badge.plus")
+                        }
+                        Button {
+                            showingNewReminderSheet = true
+                        } label: {
+                            Label("新建提醒事项…", systemImage: "checklist")
+                        }
+                        Divider()
+                        Button {
+                            showingReminderManager = true
+                        } label: {
+                            Label("管理全部提醒…", systemImage: "list.bullet.rectangle")
+                        }
                     } label: {
-                        Label("新建提醒事项…", systemImage: "checklist")
+                        Label("新建", systemImage: "plus")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
                     }
-                } label: {
-                    Label("新建", systemImage: "plus")
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
             }
         }
         .padding(.horizontal, 12)
@@ -124,6 +150,31 @@ struct DayDetailView: View {
             .prefix(2)
 
         return VStack(alignment: .leading, spacing: 0) {
+            if let undo = calendarVM.recentCompletionUndo {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("已完成「\(undo.title)」")
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("撤销") {
+                        Task { await calendarVM.undoRecentReminderCompletion() }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                    Button("管理") {
+                        showingReminderManager = true
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.1))
+                Divider().opacity(0.5)
+            }
+
             if !calendarVM.calendarAccessGranted && !calendarVM.remindersAccessGranted {
                 HStack(spacing: 8) {
                     Image(systemName: "calendar.badge.exclamationmark")
@@ -540,10 +591,10 @@ struct DayDetailView: View {
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.92))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
             )
     }
 
@@ -600,7 +651,9 @@ private struct QuickNewEventSheet: View {
     @State private var endDate: Date
     @State private var selectedCalendarID: String = ""
     @State private var alarmMinutes: Int = 15
+    @State private var showTitleRequiredError = false
     @State private var errorMessage: String?
+    @FocusState private var isTitleFocused: Bool
 
     init(calendarVM: CalendarViewModel) {
         self.calendarVM = calendarVM
@@ -612,12 +665,44 @@ private struct QuickNewEventSheet: View {
     }
 
     var body: some View {
+        let isTitleEmpty = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasTitleError = showTitleRequiredError && isTitleEmpty
+
         VStack(alignment: .leading, spacing: 12) {
             Text("新建日历日程")
                 .font(.headline)
 
-            TextField("日程标题", text: $title)
-                .textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Text("日程标题")
+                        .font(.caption.weight(.semibold))
+                    Text("* 必填")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+
+                TextField("请输入日程标题", text: $title)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isTitleFocused)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(hasTitleError ? Color.red : Color.clear, lineWidth: 1.5)
+                    )
+                    .onChange(of: title) { _, newValue in
+                        if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            showTitleRequiredError = false
+                            if errorMessage == "请先填写日程标题（必填项）" {
+                                errorMessage = nil
+                            }
+                        }
+                    }
+
+                if hasTitleError {
+                    Label("请填写日程标题后再保存", systemImage: "exclamationmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
 
             Toggle("全天日程", isOn: $isAllDay)
 
@@ -650,6 +735,12 @@ private struct QuickNewEventSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存") {
+                    guard !isTitleEmpty else {
+                        showTitleRequiredError = true
+                        errorMessage = "请先填写日程标题（必填项）"
+                        isTitleFocused = true
+                        return
+                    }
                     Task {
                         do {
                             try await calendarVM.createEvent(
@@ -667,11 +758,13 @@ private struct QuickNewEventSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(16)
         .frame(width: 340)
+        .onAppear {
+            isTitleFocused = true
+        }
     }
 }
 
@@ -693,7 +786,9 @@ private struct QuickNewReminderSheet: View {
     @State private var customAdvanceInput: String = ""
     @State private var notes: String
     @State private var alsoSyncToSystem: Bool = false
+    @State private var showTitleRequiredError = false
     @State private var errorMessage: String?
+    @FocusState private var isTitleFocused: Bool
 
     init(calendarVM: CalendarViewModel, editingReminder: CustomReminder? = nil) {
         self.calendarVM = calendarVM
@@ -808,14 +903,46 @@ private struct QuickNewReminderSheet: View {
     }
 
     var body: some View {
+        let isTitleEmpty = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasTitleError = showTitleRequiredError && isTitleEmpty
+
         VStack(alignment: .leading, spacing: 10) {
             Text(editingReminder == nil ? "新建提醒事项" : "编辑提醒事项")
                 .font(.headline)
 
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
-                    TextField("例如：妈妈生日、还信用卡、体检", text: $title)
-                        .textFieldStyle(.roundedBorder)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text("提醒标题")
+                                .font(.caption.weight(.semibold))
+                            Text("* 必填")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+
+                        TextField("例如：妈妈生日、还信用卡、体检", text: $title)
+                            .textFieldStyle(.roundedBorder)
+                            .focused($isTitleFocused)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(hasTitleError ? Color.red : Color.clear, lineWidth: 1.5)
+                            )
+                            .onChange(of: title) { _, newValue in
+                                if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    showTitleRequiredError = false
+                                    if errorMessage == "请先填写提醒标题（必填项）" {
+                                        errorMessage = nil
+                                    }
+                                }
+                            }
+
+                        if hasTitleError {
+                            Label("请填写提醒标题后再保存", systemImage: "exclamationmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+                    }
 
                     Picker("历法类型", selection: $calendarType) {
                         ForEach(ReminderCalendarType.allCases) { type in
@@ -885,9 +1012,10 @@ private struct QuickNewReminderSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存") {
-                    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !cleanTitle.isEmpty else {
-                        errorMessage = "请输入提醒标题"
+                    guard !isTitleEmpty else {
+                        showTitleRequiredError = true
+                        errorMessage = "请先填写提醒标题（必填项）"
+                        isTitleFocused = true
                         return
                     }
                     let model = draftReminder
@@ -897,11 +1025,13 @@ private struct QuickNewReminderSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(16)
         .frame(width: 380)
+        .onAppear {
+            isTitleFocused = true
+        }
     }
 
     private var lunarDatePickerSection: some View {
@@ -1026,5 +1156,227 @@ private struct QuickNewReminderSheet: View {
         } else {
             selectedAdvanceDays.insert(day)
         }
+    }
+}
+
+private enum ReminderManagerFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case active = "进行中"
+    case completedOrPaused = "已完成 / 已暂停"
+
+    var id: String { rawValue }
+}
+
+private struct ReminderManagerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var calendarVM: CalendarViewModel
+
+    @State private var filter: ReminderManagerFilter = .all
+    @State private var showingCreateSheet = false
+    @State private var editingReminder: CustomReminder?
+
+    private static let nextDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "yyyy年M月d日 EEE"
+        return df
+    }()
+
+    private var filteredReminders: [CustomReminder] {
+        let all = calendarVM.customReminderStore.reminders.sorted { $0.createdAt > $1.createdAt }
+        switch filter {
+        case .all:
+            return all
+        case .active:
+            return all.filter { rem in
+                rem.isEnabled && CustomReminderEngine.nextOccurrence(of: rem, after: Date()) != nil
+            }
+        case .completedOrPaused:
+            return all.filter { rem in
+                !rem.isEnabled
+                    || !rem.completedOccurrenceKeys.isEmpty
+                    || CustomReminderEngine.nextOccurrence(of: rem, after: Date()) == nil
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("提醒事项管理")
+                        .font(.headline)
+                    Text("支持查看全部公历 / 农历提醒，可随时撤销误点完成或恢复每年重复。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    showingCreateSheet = true
+                } label: {
+                    Label("新建", systemImage: "plus")
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+
+            Picker("筛选", selection: $filter) {
+                ForEach(ReminderManagerFilter.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if filteredReminders.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "checklist")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                    Text(calendarVM.customReminderStore.reminders.isEmpty ? "暂无自定义提醒事项" : "当前筛选下暂无提醒")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if calendarVM.customReminderStore.reminders.isEmpty {
+                        Button("新建第一条提醒…") {
+                            showingCreateSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, minHeight: 240)
+            } else {
+                ScrollView(.vertical) {
+                    VStack(spacing: 8) {
+                        ForEach(filteredReminders) { reminder in
+                            managerRow(reminder)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .scrollIndicators(.hidden)
+                .frame(maxHeight: 360)
+            }
+
+            HStack {
+                Spacer()
+                Button("完成") {
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 400)
+        .sheet(isPresented: $showingCreateSheet) {
+            QuickNewReminderSheet(calendarVM: calendarVM)
+        }
+        .sheet(item: $editingReminder) { reminder in
+            QuickNewReminderSheet(calendarVM: calendarVM, editingReminder: reminder)
+        }
+    }
+
+    private func managerRow(_ reminder: CustomReminder) -> some View {
+        let nextOcc = reminder.isEnabled ? CustomReminderEngine.nextOccurrence(of: reminder, after: Date()) : nil
+        let hasCompletedHistory = !reminder.completedOccurrenceKeys.isEmpty
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(reminder.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(reminder.isEnabled ? .primary : .secondary)
+                    .lineLimit(1)
+
+                Text(reminder.calendarType.displayName)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(reminder.calendarType == .lunar ? Color.orange : Color.accentColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        (reminder.calendarType == .lunar ? Color.orange : Color.accentColor).opacity(0.14),
+                        in: Capsule()
+                    )
+
+                if reminder.repeatRule != .once {
+                    Text(reminder.repeatRule.displayName)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                }
+
+                if !reminder.isEnabled {
+                    statusPill("已暂停", color: .secondary)
+                } else if nextOcc == nil {
+                    statusPill(hasCompletedHistory ? "已完成" : "已过期", color: hasCompletedHistory ? .green : .secondary)
+                } else if hasCompletedHistory {
+                    statusPill("已打卡\(reminder.completedOccurrenceKeys.count)次", color: .green)
+                }
+
+                Spacer()
+
+                Toggle("", isOn: Binding(
+                    get: { reminder.isEnabled },
+                    set: { newVal in
+                        Task { await calendarVM.setCustomReminderEnabled(id: reminder.id, isEnabled: newVal) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(WenBarSwitchToggleStyle())
+            }
+
+            Text(CustomReminderEngine.scheduleSummary(for: reminder))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let nextOcc {
+                let countdown = CountdownFormatter.describe(from: Date(), to: nextOcc.targetDate, isAllDay: false)
+                let remainText = countdown.unit.isEmpty ? countdown.number : "\(countdown.number)\(countdown.unit)后"
+                Text("下次提醒：\(Self.nextDateFormatter.string(from: nextOcc.targetDate))（\(remainText)）")
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            HStack(spacing: 8) {
+                if hasCompletedHistory {
+                    Button {
+                        Task { await calendarVM.restoreCustomReminderCompletions(id: reminder.id) }
+                    } label: {
+                        Label("恢复未完成", systemImage: "arrow.uturn.backward")
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+
+                Button("编辑") {
+                    editingReminder = reminder
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+
+                Button("删除", role: .destructive) {
+                    Task { await calendarVM.deleteCustomReminder(id: reminder.id) }
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func statusPill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.14), in: Capsule())
     }
 }

@@ -180,7 +180,7 @@ struct CalendarMonthView: View {
                 }
             }
             .background(cellBackground(day: day, isSelected: isSelected))
-            .opacity(day.isCurrentMonth ? 1.0 : 0.35)
+            .opacity(day.isCurrentMonth ? 1.0 : 0.48)
         }
         .buttonStyle(.plain)
     }

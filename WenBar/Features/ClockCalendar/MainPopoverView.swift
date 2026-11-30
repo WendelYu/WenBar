@@ -200,20 +200,19 @@ struct MainPopoverView: View {
         .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.92))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                 )
         )
     }
 
     @ViewBuilder
     private var adaptiveBackground: some View {
-        if #available(macOS 26.0, *) {
-            Color.clear.background(.ultraThinMaterial)
-        } else {
-            Color.clear.background(.regularMaterial)
+        ZStack {
+            Rectangle().fill(.thickMaterial)
+            Color(nsColor: .windowBackgroundColor).opacity(0.76)
         }
     }
 }

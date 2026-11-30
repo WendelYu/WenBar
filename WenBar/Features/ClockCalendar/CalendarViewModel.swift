@@ -37,6 +37,12 @@ struct CalendarEventItem: Identifiable, Sendable {
     let isSubscriptionType: Bool
 }
 
+struct ReminderCompletionUndo: Equatable, Sendable {
+    let reminderID: UUID
+    let title: String
+    let occurrenceDateKey: String
+}
+
 private final class EventStoreBox: @unchecked Sendable {
     let store = EKEventStore()
 
@@ -83,6 +89,7 @@ final class CalendarViewModel {
     var upcomingEvents: [CalendarEventItem] = []
     var customRemindersForSelectedDate: [ReminderOccurrence] = []
     var upcomingCustomReminders: [ReminderOccurrence] = []
+    var recentCompletionUndo: ReminderCompletionUndo?
     var selectedDayHoliday: HolidayDay?
     var nextSolarTerm: NextSolarTermInfo?
     var calendarAccessGranted: Bool = false
@@ -95,6 +102,7 @@ final class CalendarViewModel {
     private let holidayRepo: HolidayRepository
     private let settingsStore: SettingsStore
     private var lifecycleObservers: [NSObjectProtocol] = []
+    private var undoDismissTask: Task<Void, Never>?
 
     private let gregorianCal: Calendar = {
         var cal = Calendar(identifier: .gregorian)
@@ -609,13 +617,72 @@ final class CalendarViewModel {
     }
 
     func toggleCustomReminderOccurrence(_ occurrence: ReminderOccurrence) async {
+        let wasCompleted = occurrence.isCompleted
         customReminderStore.toggleCompletion(
             reminderID: occurrence.reminder.id,
             occurrenceDateKey: occurrence.dateKey
         )
+        if !wasCompleted {
+            showCompletionUndo(
+                ReminderCompletionUndo(
+                    reminderID: occurrence.reminder.id,
+                    title: occurrence.reminder.title,
+                    occurrenceDateKey: occurrence.dateKey
+                )
+            )
+        } else if recentCompletionUndo?.reminderID == occurrence.reminder.id
+                    && recentCompletionUndo?.occurrenceDateKey == occurrence.dateKey {
+            recentCompletionUndo = nil
+            undoDismissTask?.cancel()
+            undoDismissTask = nil
+        }
         resyncCustomReminderNotifications()
         refreshCustomReminders()
         await rebuildGrid()
+    }
+
+    func undoRecentReminderCompletion() async {
+        guard let undo = recentCompletionUndo else { return }
+        recentCompletionUndo = nil
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        customReminderStore.setOccurrenceCompleted(
+            reminderID: undo.reminderID,
+            occurrenceDateKey: undo.occurrenceDateKey,
+            completed: false
+        )
+        resyncCustomReminderNotifications()
+        refreshCustomReminders()
+        await rebuildGrid()
+    }
+
+    func setCustomReminderEnabled(id: UUID, isEnabled: Bool) async {
+        customReminderStore.setEnabled(reminderID: id, isEnabled: isEnabled)
+        resyncCustomReminderNotifications()
+        refreshCustomReminders()
+        await rebuildGrid()
+    }
+
+    func restoreCustomReminderCompletions(id: UUID) async {
+        customReminderStore.clearCompletedOccurrences(reminderID: id)
+        if recentCompletionUndo?.reminderID == id {
+            recentCompletionUndo = nil
+            undoDismissTask?.cancel()
+            undoDismissTask = nil
+        }
+        resyncCustomReminderNotifications()
+        refreshCustomReminders()
+        await rebuildGrid()
+    }
+
+    private func showCompletionUndo(_ undo: ReminderCompletionUndo) {
+        undoDismissTask?.cancel()
+        recentCompletionUndo = undo
+        undoDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            self?.recentCompletionUndo = nil
+        }
     }
 
     func resyncCustomReminderNotifications() {

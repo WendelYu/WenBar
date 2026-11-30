@@ -286,7 +286,12 @@ final class StatusBarController: NSObject {
             rootView: DiskPopoverView(diskManager: diskManager, settingsStore: settingsStore)
                 .padding(14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(.regularMaterial)
+                .background(
+                    ZStack {
+                        Rectangle().fill(.thickMaterial)
+                        Color(nsColor: .windowBackgroundColor).opacity(0.76)
+                    }
+                )
         )
         diskPanel = panel
         return panel
