@@ -178,6 +178,29 @@ struct MainPopoverView: View {
                 .disabled(diskManager.isProcessing)
             }
 
+            if let progress = diskManager.activeProgress {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(
+                        progress.phase == .cleaning
+                            ? "清理「\(progress.volumeName)」：已扫 \(progress.scannedDirectories) 目录"
+                            : "正在推出「\(progress.volumeName)」…"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    Spacer()
+                    if progress.phase == .cleaning {
+                        Button("跳过清理") {
+                            diskManager.skipCurrentCleanupAndEject()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+
             ForEach(diskManager.externalVolumes.prefix(2)) { vol in
                 HStack(spacing: 6) {
                     Text(vol.name)
@@ -192,6 +215,7 @@ struct MainPopoverView: View {
                             diskManager.cleanAndEject(volume: vol)
                         }
                         .controlSize(.mini)
+                        .disabled(diskManager.isProcessing)
                     }
                 }
             }

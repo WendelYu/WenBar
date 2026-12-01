@@ -76,6 +76,9 @@ public struct WenBarSettingsModel: Codable, Sendable, Equatable {
     public var showStandaloneDiskIcon: Bool
     public var showDisksInMainPopover: Bool
     public var enabledJunkRules: Set<JunkRule>
+    public var diskCleanupMode: DiskCleanupMode
+    public var skipHeavyDevDirectoriesOnCleanup: Bool
+    public var cleanupTimeBudgetSeconds: Int
 
     // Archive Tools
     public var defaultArchiveFormat: ArchiveFormat
@@ -107,6 +110,9 @@ public struct WenBarSettingsModel: Codable, Sendable, Equatable {
         showStandaloneDiskIcon: Bool = true,
         showDisksInMainPopover: Bool = true,
         enabledJunkRules: Set<JunkRule> = Set(JunkRule.allCases),
+        diskCleanupMode: DiskCleanupMode = .smartFast,
+        skipHeavyDevDirectoriesOnCleanup: Bool = true,
+        cleanupTimeBudgetSeconds: Int = 0,
         defaultArchiveFormat: ArchiveFormat = .zip,
         defaultCompressionLevel: CompressionLevel = .normal,
         deleteSourceDSStoreAfterCompress: Bool = true,
@@ -133,6 +139,9 @@ public struct WenBarSettingsModel: Codable, Sendable, Equatable {
         self.showStandaloneDiskIcon = showStandaloneDiskIcon
         self.showDisksInMainPopover = showDisksInMainPopover
         self.enabledJunkRules = enabledJunkRules
+        self.diskCleanupMode = diskCleanupMode
+        self.skipHeavyDevDirectoriesOnCleanup = skipHeavyDevDirectoriesOnCleanup
+        self.cleanupTimeBudgetSeconds = cleanupTimeBudgetSeconds
         self.defaultArchiveFormat = defaultArchiveFormat
         self.defaultCompressionLevel = defaultCompressionLevel
         self.deleteSourceDSStoreAfterCompress = deleteSourceDSStoreAfterCompress
@@ -163,6 +172,9 @@ public struct WenBarSettingsModel: Codable, Sendable, Equatable {
         showStandaloneDiskIcon = try c.decodeIfPresent(Bool.self, forKey: .showStandaloneDiskIcon) ?? d.showStandaloneDiskIcon
         showDisksInMainPopover = try c.decodeIfPresent(Bool.self, forKey: .showDisksInMainPopover) ?? d.showDisksInMainPopover
         enabledJunkRules = try c.decodeIfPresent(Set<JunkRule>.self, forKey: .enabledJunkRules) ?? d.enabledJunkRules
+        diskCleanupMode = try c.decodeIfPresent(DiskCleanupMode.self, forKey: .diskCleanupMode) ?? d.diskCleanupMode
+        skipHeavyDevDirectoriesOnCleanup = try c.decodeIfPresent(Bool.self, forKey: .skipHeavyDevDirectoriesOnCleanup) ?? d.skipHeavyDevDirectoriesOnCleanup
+        cleanupTimeBudgetSeconds = try c.decodeIfPresent(Int.self, forKey: .cleanupTimeBudgetSeconds) ?? d.cleanupTimeBudgetSeconds
         defaultArchiveFormat = try c.decodeIfPresent(ArchiveFormat.self, forKey: .defaultArchiveFormat) ?? d.defaultArchiveFormat
         defaultCompressionLevel = try c.decodeIfPresent(CompressionLevel.self, forKey: .defaultCompressionLevel) ?? d.defaultCompressionLevel
         deleteSourceDSStoreAfterCompress = try c.decodeIfPresent(Bool.self, forKey: .deleteSourceDSStoreAfterCompress) ?? d.deleteSourceDSStoreAfterCompress

@@ -1,6 +1,8 @@
 import Foundation
 import AppKit
 import DiskArbitration
+import Darwin
+import os
 import WenBarCore
 
 struct BusyVolumeAlertState: Identifiable, Sendable {
@@ -10,6 +12,32 @@ struct BusyVolumeAlertState: Identifiable, Sendable {
     let errorMessage: String
 }
 
+struct EjectOperationProgress: Sendable, Equatable {
+    enum Phase: Sendable, Equatable {
+        case cleaning
+        case ejecting
+        case checkingBusyProcesses
+    }
+
+    let volumeID: String
+    let volumeName: String
+    let phase: Phase
+    let mode: DiskCleanupMode
+    let scannedDirectories: Int
+    let removedCount: Int
+    let currentDirectoryName: String
+}
+
+private struct OperationCancelState: Sendable {
+    var skipCleanup: Bool = false
+    var cancelAll: Bool = false
+}
+
+private struct EjectFailure: Error, Sendable {
+    let code: Int
+    let message: String
+}
+
 @MainActor
 @Observable
 final class ExternalDriveManager {
@@ -17,6 +45,8 @@ final class ExternalDriveManager {
     var busyAlert: BusyVolumeAlertState?
     var statusMessage: String?
     var isProcessing: Bool = false
+    var activeProgress: EjectOperationProgress?
+    var activityRevision: Int = 0
 
     // System-level anti-pollution preferences
     var dontWriteUSBStores: Bool = false
@@ -24,16 +54,28 @@ final class ExternalDriveManager {
 
     private let settingsStore: SettingsStore
     private var observers: [NSObjectProtocol] = []
+    private let cancelLock = OSAllocatedUnfairLock(initialState: OperationCancelState())
+    private var activityMonitor: VolumeActivityMonitor!
     @ObservationIgnored var onVolumesChanged: (() -> Void)?
 
     init(settingsStore: SettingsStore) {
         self.settingsStore = settingsStore
+        self.activityMonitor = VolumeActivityMonitor { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.activityRevision &+= 1
+            }
+        }
         refreshVolumes()
         refreshSystemAntiPollutionFlags()
         startObservingMountEvents()
     }
 
-    func refreshVolumes() {
+    func activitySummary(for volume: VolumeDescriptor) -> VolumeActivitySummary {
+        _ = activityRevision
+        return activityMonitor.summary(for: volume.mountPoint)
+    }
+
+    func refreshVolumes(newlyMountedURL: URL? = nil) {
         let keys: [URLResourceKey] = [
             .volumeNameKey,
             .volumeLocalizedFormatDescriptionKey,
@@ -51,6 +93,7 @@ final class ExternalDriveManager {
             options: [.skipHiddenVolumes]
         ) else {
             externalVolumes = []
+            activityMonitor.syncMonitoredVolumes([])
             return
         }
 
@@ -91,6 +134,11 @@ final class ExternalDriveManager {
         }
 
         externalVolumes = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let writableMounts = externalVolumes
+            .filter { !$0.isReadOnly && !$0.isTimeMachine }
+            .map(\.mountPoint)
+        let newlyMounted: Set<String> = newlyMountedURL.map { [$0.standardizedFileURL.path] } ?? []
+        activityMonitor.syncMonitoredVolumes(writableMounts, newlyMountedPaths: newlyMounted)
         onVolumesChanged?()
     }
 
@@ -145,32 +193,67 @@ final class ExternalDriveManager {
         try? task.run()
     }
 
-    func cleanAndEject(volume: VolumeDescriptor) {
+    func cleanAndEject(volume: VolumeDescriptor, modeOverride: DiskCleanupMode? = nil) {
+        guard !isProcessing else { return }
         Task {
-            await performCleanAndEject(volumes: [volume], cleanFirst: true)
+            await performCleanAndEject(volumes: [volume], cleanFirst: true, modeOverride: modeOverride)
         }
+    }
+
+    func deepCleanAndEject(volume: VolumeDescriptor) {
+        cleanAndEject(volume: volume, modeOverride: .deepFull)
     }
 
     func ejectOnly(volume: VolumeDescriptor) {
+        guard !isProcessing else { return }
         Task {
-            await performCleanAndEject(volumes: [volume], cleanFirst: false)
+            await performCleanAndEject(volumes: [volume], cleanFirst: false, modeOverride: nil)
         }
     }
 
-    func cleanAndEjectAll() {
+    func cleanAndEjectAll(modeOverride: DiskCleanupMode? = nil) {
+        guard !isProcessing else { return }
         let snapshot = externalVolumes
         guard !snapshot.isEmpty else { return }
         Task {
-            await performCleanAndEject(volumes: snapshot, cleanFirst: true)
+            await performCleanAndEject(volumes: snapshot, cleanFirst: true, modeOverride: modeOverride)
         }
     }
 
+    /// Cancels ongoing junk scanning and proceeds directly to eject the volume.
+    func skipCurrentCleanupAndEject() {
+        cancelLock.withLock { $0.skipCleanup = true }
+        statusMessage = "正在跳过剩余清理并立即推出…"
+    }
+
+    /// Cancels the ongoing cleanup/eject workflow without ejecting.
+    func cancelCurrentOperation() {
+        cancelLock.withLock { $0.cancelAll = true }
+        statusMessage = "正在取消操作…"
+    }
+
     func forceEject(volume: VolumeDescriptor) {
+        guard !isProcessing else { return }
         Task {
             isProcessing = true
-            defer { isProcessing = false }
-            let result = await Task.detached {
-                Self.ejectVolumeSync(at: volume.mountPoint, force: true)
+            activeProgress = EjectOperationProgress(
+                volumeID: volume.id,
+                volumeName: volume.name,
+                phase: .ejecting,
+                mode: .smartFast,
+                scannedDirectories: 0,
+                removedCount: 0,
+                currentDirectoryName: volume.name
+            )
+            defer {
+                activeProgress = nil
+                isProcessing = false
+            }
+
+            let monitor = activityMonitor!
+            let result = await Task.detached(priority: .userInitiated) {
+                _ = monitor.pauseAndSnapshot(for: volume.mountPoint)
+                return Self.ejectVolumeSync(at: volume.mountPoint, force: true)
             }.value
 
             switch result {
@@ -180,78 +263,318 @@ final class ExternalDriveManager {
                 NotificationService.shared.post(title: "已强制推出磁盘", body: "\(volume.name) 已安全断开。")
                 refreshVolumes()
             case let .failure(err):
-                statusMessage = "强制推出失败：\(err.localizedDescription)"
+                if !volume.isReadOnly && !volume.isTimeMachine {
+                    monitor.startMonitoring(mountPoint: volume.mountPoint, trackedSinceMount: false)
+                }
+                statusMessage = "强制推出失败：\(err.message)"
             }
         }
     }
 
-    private func performCleanAndEject(volumes: [VolumeDescriptor], cleanFirst: Bool) async {
+    private struct SingleVolumeOutcome: Sendable {
+        let volume: VolumeDescriptor
+        let cleanedCount: Int
+        let freedBytes: Int64
+        let skippedCleanup: Bool
+        let cancelledAll: Bool
+        let skippedTimeMachine: Bool
+        let usedSmartFast: Bool
+        let ejectFailure: EjectFailure?
+        let occupyingProcesses: [OccupyingProcess]
+    }
+
+    private func performCleanAndEject(
+        volumes: [VolumeDescriptor],
+        cleanFirst: Bool,
+        modeOverride: DiskCleanupMode?
+    ) async {
         isProcessing = true
-        defer { isProcessing = false }
+        cancelLock.withLock {
+            $0.skipCleanup = false
+            $0.cancelAll = false
+        }
+        defer {
+            activeProgress = nil
+            isProcessing = false
+        }
 
-        var cleanedTotal = 0
-        var freedBytesTotal: Int64 = 0
         let rules = settingsStore.settings.enabledJunkRules
+        let effectiveMode = modeOverride ?? settingsStore.settings.diskCleanupMode
+        let skipDevDirs = settingsStore.settings.skipHeavyDevDirectoriesOnCleanup
+        let timeBudgetSeconds = settingsStore.settings.cleanupTimeBudgetSeconds
+        let timeBudget: TimeInterval? = timeBudgetSeconds > 0 ? TimeInterval(timeBudgetSeconds) : nil
+        let monitor = activityMonitor!
+        let cancelLock = self.cancelLock
 
-        for volume in volumes {
-            if cleanFirst {
-                switch DiskSafetyGuard.validateForCleanup(volume) {
-                case .success:
-                    let report = await Task.detached {
-                        JunkFileCleaner.clean(rootDirectory: volume.mountPoint, rules: rules)
-                    }.value
-                    cleanedTotal += report.removedCount
-                    freedBytesTotal += report.freedBytes
-                case let .failure(reason):
-                    // Time Machine or read-only: skip junk deletion, allow normal eject
-                    if reason == .timeMachineBackup {
-                        statusMessage = "已跳过 Time Machine 备份盘 \(volume.name) 的清理，仅执行推出。"
+        // Single volume or multi-volume concurrent execution via TaskGroup
+        let outcomes: [SingleVolumeOutcome]
+        if volumes.count == 1, let single = volumes.first {
+            let outcome = await processSingleVolume(
+                volume: single,
+                cleanFirst: cleanFirst,
+                rules: rules,
+                mode: effectiveMode,
+                skipDevDirs: skipDevDirs,
+                timeBudget: timeBudget,
+                monitor: monitor,
+                cancelLock: cancelLock
+            )
+            outcomes = [outcome]
+        } else {
+            outcomes = await withTaskGroup(of: SingleVolumeOutcome.self, returning: [SingleVolumeOutcome].self) { group in
+                for volume in volumes {
+                    group.addTask {
+                        await self.processSingleVolume(
+                            volume: volume,
+                            cleanFirst: cleanFirst,
+                            rules: rules,
+                            mode: effectiveMode,
+                            skipDevDirs: skipDevDirs,
+                            timeBudget: timeBudget,
+                            monitor: monitor,
+                            cancelLock: cancelLock
+                        )
                     }
                 }
+                var collected: [SingleVolumeOutcome] = []
+                for await item in group {
+                    collected.append(item)
+                }
+                return collected
+            }
+        }
+
+        refreshVolumes()
+
+        if outcomes.allSatisfy({ $0.cancelledAll }) {
+            statusMessage = "已取消清理与推出操作"
+            return
+        }
+
+        if let failed = outcomes.first(where: { $0.ejectFailure != nil }),
+           let failure = failed.ejectFailure {
+            busyAlert = BusyVolumeAlertState(
+                volume: failed.volume,
+                processes: failed.occupyingProcesses,
+                errorMessage: failure.message
+            )
+            statusMessage = "推出 \(failed.volume.name) 失败：设备正忙"
+            return
+        }
+
+        let succeeded = outcomes.filter { !$0.cancelledAll && $0.ejectFailure == nil }
+        guard !succeeded.isEmpty else { return }
+
+        let cleanedTotal = succeeded.reduce(0) { $0 + $1.cleanedCount }
+        let freedBytesTotal = succeeded.reduce(Int64(0)) { $0 + $1.freedBytes }
+        let anySkippedCleanup = succeeded.contains { $0.skippedCleanup }
+        let anyTimeMachine = succeeded.contains { $0.skippedTimeMachine }
+        let names = succeeded.map(\.volume.name).joined(separator: "、")
+        let sizeText = ByteCountFormatter.string(fromByteCount: freedBytesTotal, countStyle: .file)
+
+        if anyTimeMachine && succeeded.count == 1 {
+            statusMessage = "已跳过 Time Machine 备份盘 \(names) 的清理，仅执行推出。"
+            NotificationService.shared.post(title: "外接磁盘已安全推出", body: "\(names) 可以安全拔出了。")
+        } else if cleanFirst && cleanedTotal > 0 {
+            let suffix = anySkippedCleanup ? "（已跳过剩余扫描）" : ""
+            statusMessage = "已清理 \(cleanedTotal) 个垃圾文件（\(sizeText)）并推出 \(names)\(suffix)"
+            NotificationService.shared.post(
+                title: "外接磁盘已清理并安全推出",
+                body: "\(names)：清理了 \(cleanedTotal) 项系统垃圾（\(sizeText)）。"
+            )
+        } else {
+            let suffix = anySkippedCleanup ? "（已跳过清理）" : ""
+            statusMessage = "已安全推出 \(names)\(suffix)"
+            NotificationService.shared.post(title: "外接磁盘已安全推出", body: "\(names) 可以安全拔出了。")
+        }
+    }
+
+    private func processSingleVolume(
+        volume: VolumeDescriptor,
+        cleanFirst: Bool,
+        rules: Set<JunkRule>,
+        mode: DiskCleanupMode,
+        skipDevDirs: Bool,
+        timeBudget: TimeInterval?,
+        monitor: VolumeActivityMonitor,
+        cancelLock: OSAllocatedUnfairLock<OperationCancelState>
+    ) async -> SingleVolumeOutcome {
+        let canClean: Bool
+        let skippedTM: Bool
+        if cleanFirst {
+            switch DiskSafetyGuard.validateForCleanup(volume) {
+            case .success:
+                canClean = true
+                skippedTM = false
+            case let .failure(reason):
+                canClean = false
+                skippedTM = (reason == .timeMachineBackup)
+            }
+        } else {
+            canClean = false
+            skippedTM = false
+        }
+
+        // Flush and stop FSEventStream before cleanup/unmount so our monitor cannot interfere with unmount.
+        let activitySnapshot = await Task.detached(priority: .userInitiated) {
+            monitor.pauseAndSnapshot(for: volume.mountPoint)
+        }.value
+
+        var cleanedCount = 0
+        var freedBytes: Int64 = 0
+        var skippedCleanup = false
+        let usedSmartFast = (mode == .smartFast)
+
+        if canClean {
+            activeProgress = EjectOperationProgress(
+                volumeID: volume.id,
+                volumeName: volume.name,
+                phase: .cleaning,
+                mode: mode,
+                scannedDirectories: 0,
+                removedCount: 0,
+                currentDirectoryName: volume.name
+            )
+
+            let cleanOptions: JunkCleanOptions
+            if mode == .smartFast {
+                let expandedTargets = JunkFileCleaner.expandTargetDirectoriesWithAncestors(
+                    rootDirectory: volume.mountPoint,
+                    dirtyDirectories: activitySnapshot.dirtyDirectories
+                )
+                cleanOptions = JunkCleanOptions(
+                    timeBudgetSeconds: timeBudget,
+                    skipHeavyDevDirectories: skipDevDirs,
+                    targetDirectories: expandedTargets,
+                    recursiveSubtrees: activitySnapshot.overflowSubtrees
+                )
+            } else {
+                cleanOptions = JunkCleanOptions(
+                    timeBudgetSeconds: timeBudget,
+                    skipHeavyDevDirectories: skipDevDirs,
+                    targetDirectories: nil
+                )
             }
 
-            let ejectResult = await Task.detached {
-                Self.ejectVolumeSync(at: volume.mountPoint, force: false)
+            let volumeID = volume.id
+            let volumeName = volume.name
+            let report = await Task.detached(priority: .userInitiated) {
+                JunkFileCleaner.clean(
+                    rootDirectory: volume.mountPoint,
+                    rules: rules,
+                    options: cleanOptions,
+                    isCancelled: {
+                        cancelLock.withLock { $0.skipCleanup || $0.cancelAll }
+                    },
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.activeProgress = EjectOperationProgress(
+                                volumeID: volumeID,
+                                volumeName: volumeName,
+                                phase: .cleaning,
+                                mode: mode,
+                                scannedDirectories: progress.scannedDirectories,
+                                removedCount: progress.removedCount,
+                                currentDirectoryName: progress.currentDirectoryName
+                            )
+                        }
+                    }
+                )
             }.value
 
-            switch ejectResult {
-            case .success:
-                let sizeText = ByteCountFormatter.string(fromByteCount: freedBytesTotal, countStyle: .file)
-                if cleanFirst && cleanedTotal > 0 {
-                    statusMessage = "已清理 \(cleanedTotal) 个垃圾文件（\(sizeText)）并推出 \(volume.name)"
-                    NotificationService.shared.post(
-                        title: "外接磁盘已清理并安全推出",
-                        body: "\(volume.name)：清理了 \(cleanedTotal) 项系统垃圾（\(sizeText)）。"
-                    )
-                } else {
-                    statusMessage = "已安全推出 \(volume.name)"
-                    NotificationService.shared.post(title: "外接磁盘已安全推出", body: "\(volume.name) 可以安全拔出了。")
-                }
-                refreshVolumes()
+            cleanedCount = report.removedCount
+            freedBytes = report.freedBytes
+            skippedCleanup = report.wasCancelled || report.hitTimeBudget
 
-            case let .failure(err):
-                let processes = await Task.detached {
-                    Self.detectOccupyingProcesses(at: volume.mountPoint)
-                }.value
-                busyAlert = BusyVolumeAlertState(
+            let cancelAllRequested = cancelLock.withLock { $0.cancelAll }
+            if cancelAllRequested {
+                if !volume.isReadOnly && !volume.isTimeMachine {
+                    monitor.startMonitoring(mountPoint: volume.mountPoint, trackedSinceMount: false)
+                }
+                return SingleVolumeOutcome(
                     volume: volume,
-                    processes: processes,
-                    errorMessage: err.localizedDescription
+                    cleanedCount: cleanedCount,
+                    freedBytes: freedBytes,
+                    skippedCleanup: true,
+                    cancelledAll: true,
+                    skippedTimeMachine: skippedTM,
+                    usedSmartFast: usedSmartFast,
+                    ejectFailure: nil,
+                    occupyingProcesses: []
                 )
-                statusMessage = "推出 \(volume.name) 失败：设备正忙"
-                return
             }
+        }
+
+        activeProgress = EjectOperationProgress(
+            volumeID: volume.id,
+            volumeName: volume.name,
+            phase: .ejecting,
+            mode: mode,
+            scannedDirectories: 0,
+            removedCount: cleanedCount,
+            currentDirectoryName: volume.name
+        )
+
+        let ejectResult = await Task.detached(priority: .userInitiated) {
+            Self.ejectVolumeSync(at: volume.mountPoint, force: false)
+        }.value
+
+        switch ejectResult {
+        case .success:
+            return SingleVolumeOutcome(
+                volume: volume,
+                cleanedCount: cleanedCount,
+                freedBytes: freedBytes,
+                skippedCleanup: skippedCleanup,
+                cancelledAll: false,
+                skippedTimeMachine: skippedTM,
+                usedSmartFast: usedSmartFast,
+                ejectFailure: nil,
+                occupyingProcesses: []
+            )
+        case let .failure(failure):
+            if !volume.isReadOnly && !volume.isTimeMachine {
+                monitor.startMonitoring(mountPoint: volume.mountPoint, trackedSinceMount: false)
+            }
+            activeProgress = EjectOperationProgress(
+                volumeID: volume.id,
+                volumeName: volume.name,
+                phase: .checkingBusyProcesses,
+                mode: mode,
+                scannedDirectories: 0,
+                removedCount: cleanedCount,
+                currentDirectoryName: volume.name
+            )
+            let processes = await Task.detached(priority: .userInitiated) {
+                Self.detectOccupyingProcesses(at: volume.mountPoint)
+            }.value
+            return SingleVolumeOutcome(
+                volume: volume,
+                cleanedCount: cleanedCount,
+                freedBytes: freedBytes,
+                skippedCleanup: skippedCleanup,
+                cancelledAll: false,
+                skippedTimeMachine: skippedTM,
+                usedSmartFast: usedSmartFast,
+                ejectFailure: failure,
+                occupyingProcesses: processes
+            )
         }
     }
 
     private func startObservingMountEvents() {
         let nc = NSWorkspace.shared.notificationCenter
-        let names: [NSNotification.Name] = [
-            NSWorkspace.didMountNotification,
-            NSWorkspace.didUnmountNotification,
-            NSWorkspace.didRenameVolumeNotification
-        ]
-        for name in names {
+
+        let mountObs = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] note in
+            let mountedURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+            Task { @MainActor in
+                self?.refreshVolumes(newlyMountedURL: mountedURL)
+            }
+        }
+        observers.append(mountObs)
+
+        for name in [NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.refreshVolumes()
@@ -261,10 +584,11 @@ final class ExternalDriveManager {
         }
     }
 
+    /// Fast O(open file descriptors) occupancy detection using `lsof -n -P -F pcLu -- <mountPoint>` (NO `+D` directory walk!).
     private nonisolated static func detectOccupyingProcesses(at mountPoint: URL) -> [OccupyingProcess] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["+D", mountPoint.path]
+        process.arguments = ["-n", "-P", "-F", "pcLu", "--", mountPoint.path]
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -277,33 +601,36 @@ final class ExternalDriveManager {
 
         do {
             try process.run()
+            if semaphore.wait(timeout: .now() + 2.5) == .timedOut, process.isRunning {
+                process.terminate()
+                _ = semaphore.wait(timeout: .now() + 0.3)
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8) ?? ""
+            return LsofParser.parseMachineOutput(output)
         } catch {
             return []
         }
-
-        if semaphore.wait(timeout: .now() + 4.0) == .timedOut, process.isRunning {
-            process.terminate()
-            _ = semaphore.wait(timeout: .now() + 0.5)
-        }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        return LsofParser.parseStandardOutput(output)
     }
 
-    private nonisolated static func ejectVolumeSync(at mountPoint: URL, force: Bool) -> Result<Void, NSError> {
-        // First try NSWorkspace unmountAndEjectDevice when not forcing
+    private nonisolated static func ejectVolumeSync(at mountPoint: URL, force: Bool) -> Result<Void, EjectFailure> {
+        var workspaceErrorMessage: String?
+
+        // First try NSWorkspace unmountAndEjectDevice when not forcing so Finder cleanly closes windows for this volume.
         if !force {
             do {
                 try NSWorkspace.shared.unmountAndEjectDevice(at: mountPoint)
                 return .success(())
             } catch {
-                // Fallback to DiskArbitration for finer control / error code
+                workspaceErrorMessage = error.localizedDescription
             }
         }
 
         guard let session = DASessionCreate(kCFAllocatorDefault) else {
-            return .failure(NSError(domain: "WenBarDisk", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法创建 DiskArbitration 会话"]))
+            return .failure(EjectFailure(
+                code: -1,
+                message: workspaceErrorMessage ?? "无法创建 DiskArbitration 会话"
+            ))
         }
 
         let queue = DispatchQueue(label: "com.wenbar.diskarbitration")
@@ -311,7 +638,10 @@ final class ExternalDriveManager {
         defer { DASessionSetDispatchQueue(session, nil) }
 
         guard let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, mountPoint as CFURL) else {
-            return .failure(NSError(domain: "WenBarDisk", code: -2, userInfo: [NSLocalizedDescriptionKey: "找不到磁盘设备句柄"]))
+            return .failure(EjectFailure(
+                code: -2,
+                message: workspaceErrorMessage ?? "找不到磁盘设备句柄"
+            ))
         }
 
         final class CallbackBox: @unchecked Sendable {
@@ -330,7 +660,7 @@ final class ExternalDriveManager {
             let state = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
             if let dissenter {
                 state.status = DADissenterGetStatus(dissenter)
-                if let str = DADissenterGetStatusString(dissenter) as String? {
+                if let str = DADissenterGetStatusString(dissenter) as String?, !str.isEmpty {
                     state.message = str
                 } else {
                     state.message = "卷正在被其他程序占用"
@@ -341,13 +671,26 @@ final class ExternalDriveManager {
 
         let ctx = Unmanaged.passUnretained(box).toOpaque()
         DADiskUnmount(disk, options, unmountCallback, ctx)
-        _ = box.semaphore.wait(timeout: .now() + 15)
+        // Use a shorter timeout when falling back after NSWorkspace failure so busy disks don't stall twice.
+        let unmountTimeout: TimeInterval = force ? 12 : 4
+        let waitResult = box.semaphore.wait(timeout: .now() + unmountTimeout)
 
-        if box.status != DAReturn(kDAReturnSuccess) {
-            return .failure(NSError(domain: "WenBarDisk", code: Int(box.status), userInfo: [NSLocalizedDescriptionKey: box.message]))
+        if waitResult == .timedOut {
+            return .failure(EjectFailure(
+                code: Int(kDAReturnBusy),
+                message: workspaceErrorMessage ?? "等待卷卸载超时（系统可能正在同步缓存或被占用）"
+            ))
         }
 
-        // Also eject whole physical media if ejectable
+        if box.status != DAReturn(kDAReturnSuccess) {
+            return .failure(EjectFailure(
+                code: Int(box.status),
+                message: box.message
+            ))
+        }
+
+        // Eject whole physical media if ejectable (best effort after volume is cleanly unmounted).
+        let wholeDisk = DADiskCopyWholeDisk(disk) ?? disk
         let ejectBox = CallbackBox()
         let ejectCallback: DADiskEjectCallback = { _, dissenter, context in
             guard let context else { return }
@@ -357,8 +700,13 @@ final class ExternalDriveManager {
             }
             state.semaphore.signal()
         }
-        DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), ejectCallback, Unmanaged.passUnretained(ejectBox).toOpaque())
-        _ = ejectBox.semaphore.wait(timeout: .now() + 10)
+        DADiskEject(
+            wholeDisk,
+            DADiskEjectOptions(kDADiskEjectOptionDefault),
+            ejectCallback,
+            Unmanaged.passUnretained(ejectBox).toOpaque()
+        )
+        _ = ejectBox.semaphore.wait(timeout: .now() + 5)
 
         return .success(())
     }

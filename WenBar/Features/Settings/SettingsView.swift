@@ -534,6 +534,37 @@ struct SettingsView: View {
                 ))
             }
 
+            Section("推出清理性能策略（大 U 盘 / 深层级优化）") {
+                Picker("默认清理模式", selection: Binding(
+                    get: { settingsStore.settings.diskCleanupMode },
+                    set: { settingsStore.settings.diskCleanupMode = $0 }
+                )) {
+                    ForEach(DiskCleanupMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+
+                Text(settingsStore.settings.diskCleanupMode.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("深度清理时跳过开发与缓存目录（.git、node_modules、Pods 等）", isOn: Binding(
+                    get: { settingsStore.settings.skipHeavyDevDirectoriesOnCleanup },
+                    set: { settingsStore.settings.skipHeavyDevDirectoriesOnCleanup = $0 }
+                ))
+
+                Picker("清理耗时保护上限", selection: Binding(
+                    get: { settingsStore.settings.cleanupTimeBudgetSeconds },
+                    set: { settingsStore.settings.cleanupTimeBudgetSeconds = $0 }
+                )) {
+                    Text("不限制（可随时手动跳过）").tag(0)
+                    Text("10 秒后自动结束清理并推出").tag(10)
+                    Text("20 秒后自动结束清理并推出").tag(20)
+                    Text("30 秒后自动结束清理并推出").tag(30)
+                    Text("60 秒后自动结束清理并推出").tag(60)
+                }
+            }
+
             Section("推出前默认清理规则（自动避让 Time Machine 与系统盘）") {
                 ForEach(JunkRule.allCases) { rule in
                     Toggle(rule.displayName, isOn: Binding(
