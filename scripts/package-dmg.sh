@@ -9,9 +9,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-${VERSION:-1.0.0}}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
-DEVELOPER_ID="${DEVELOPER_ID:--}"
+DEVELOPER_ID="${DEVELOPER_ID:-}"
 TEAM_ID="${TEAM_ID:-}"
 KEYCHAIN_PATH="${KEYCHAIN_PATH:-}"
+
+# Auto-detect persistent local Code Signing certificate ("WenBar Code Signing") when DEVELOPER_ID is not explicitly set.
+if [ -z "$DEVELOPER_ID" ]; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"WenBar Code Signing"'; then
+    DEVELOPER_ID="WenBar Code Signing"
+    echo "Auto-detected persistent local certificate: $DEVELOPER_ID"
+  else
+    DEVELOPER_ID="-"
+    echo "No persistent certificate found; falling back to ad-hoc signature (-)."
+  fi
+fi
 
 DIST_DIR="$ROOT_DIR/dist"
 DERIVED_DATA="$ROOT_DIR/build/PackageDerivedData"

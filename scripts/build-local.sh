@@ -15,7 +15,7 @@ xcodegen generate
 # permissions (Screen Recording, Calendar, Reminders) persist across rebuilds instead of breaking on every ad-hoc hash change.
 SIGN_IDENTITY="${SIGNING_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"WenBar Code Signing"'; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"WenBar Code Signing"'; then
     SIGN_IDENTITY="WenBar Code Signing"
   else
     SIGN_IDENTITY="-"
