@@ -196,6 +196,92 @@ final class ScreenshotAndOCRTests: XCTestCase {
         XCTAssertLessThan(match?.meanAbsoluteDiff ?? 99, 1.0)
     }
 
+    func testScrollStitchPlannerIgnoresBlankMarginsAndMatchesFastScroll() {
+        let w = 24
+        let h = 140
+        let fastShift = 64
+
+        func renderBlankTopViewport(scrollOffset: Int) -> ScrollFrameSignature {
+            var rows = [UInt8](repeating: 255, count: w * h)
+            for y in 0..<h {
+                let docY = y + scrollOffset
+                // Pure white blank zone near top of document, textured lines below
+                if docY >= 12 {
+                    for x in 0..<w {
+                        rows[y * w + x] = UInt8(((docY * 43) ^ (x * 29) ^ ((docY / 4) * 73)) & 0xFF)
+                    }
+                }
+            }
+            return ScrollFrameSignature(width: w, height: h, rows: rows)
+        }
+
+        let f0 = renderBlankTopViewport(scrollOffset: 0)
+        let f1 = renderBlankTopViewport(scrollOffset: fastShift)
+        let match = ScrollStitchPlanner.matchDownwardScroll(previous: f0, current: f1)
+        XCTAssertNotNil(match)
+        XCTAssertEqual(match?.shiftRows, fastShift)
+        XCTAssertEqual(match?.topStaticRows, 0)
+    }
+
+    func testScrollStitchPlannerHandles95PercentWhiteSparseWebpageAndRejectsUpwardBounce() {
+        let w = 64
+        let h = 160
+        let trueShift = 14
+
+        // Simulate a super sparse white webpage / WeChat chat: 96% pure white (255),
+        // only thin horizontal text lines spaced every 28 rows with subtle dark text bars.
+        func renderSparsePage(scrollOffset: Int) -> ScrollFrameSignature {
+            var rows = [UInt8](repeating: 255, count: w * h)
+            for y in 0..<h {
+                let docY = y + scrollOffset
+                let lineIndex = docY / 28
+                let inLineY = docY % 28
+                if inLineY >= 4 && inLineY <= 7 {
+                    let lineLen = 14 + ((lineIndex * 11) % 34)
+                    for x in 4..<min(w - 4, 4 + lineLen) {
+                        let glyph = ((lineIndex * 17 + x * 7 + inLineY * 3) % 3 == 0) ? UInt8(65) : UInt8(210)
+                        rows[y * w + x] = glyph
+                    }
+                }
+            }
+            return ScrollFrameSignature(width: w, height: h, rows: rows)
+        }
+
+        let f0 = renderSparsePage(scrollOffset: 100)
+        let fDown = renderSparsePage(scrollOffset: 100 + trueShift)
+        let fUp = renderSparsePage(scrollOffset: 100 - trueShift)
+
+        let downMatch = ScrollStitchPlanner.matchDownwardScroll(previous: f0, current: fDown)
+        XCTAssertNotNil(downMatch)
+        XCTAssertEqual(downMatch?.shiftRows, trueShift)
+        XCTAssertGreaterThan(downMatch?.correlation ?? 0, 0.90)
+
+        // Upward bounce should NOT produce a false downward stitch
+        let upMatch = ScrollStitchPlanner.matchDownwardScroll(previous: f0, current: fUp)
+        XCTAssertNil(upMatch)
+    }
+
+    func testOCRLayoutTwoColumnDocumentReadingOrder() {
+        let blocks = [
+            // Full-width top heading
+            OCRTextBlock(text: "论文标题", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.25, y: 0.04, width: 0.50, height: 0.05)),
+            // Left column (4 lines)
+            OCRTextBlock(text: "左栏第一行内容较长", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.04, y: 0.16, width: 0.38, height: 0.05)),
+            OCRTextBlock(text: "左栏第二行继续说明", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.04, y: 0.24, width: 0.38, height: 0.05)),
+            OCRTextBlock(text: "左栏第三行技术细节", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.04, y: 0.32, width: 0.38, height: 0.05)),
+            OCRTextBlock(text: "左栏第四行结论总结", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.04, y: 0.40, width: 0.38, height: 0.05)),
+            // Right column (4 lines)
+            OCRTextBlock(text: "右栏第一行补充说明", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.56, y: 0.16, width: 0.38, height: 0.05)),
+            OCRTextBlock(text: "右栏第二行实验数据", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.56, y: 0.24, width: 0.38, height: 0.05)),
+            OCRTextBlock(text: "右栏第三行对比分析", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.56, y: 0.32, width: 0.38, height: 0.05)),
+            OCRTextBlock(text: "右栏第四行未来展望", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.56, y: 0.40, width: 0.38, height: 0.05))
+        ]
+        let formatted = OCRTextLayoutEngine.format(blocks: blocks)
+        let leftEndIdx = formatted.rawLineText.range(of: "左栏第四行结论总结")!.upperBound
+        let rightStartIdx = formatted.rawLineText.range(of: "右栏第一行补充说明")!.lowerBound
+        XCTAssertLessThan(leftEndIdx, rightStartIdx)
+    }
+
     func testOCRCodeIndentationAndTableClustering() {
         let codeBlocks = [
             OCRTextBlock(text: "func greet() {", confidence: 0.99, boundingBox: ScreenshotRect(x: 0.10, y: 0.10, width: 0.28, height: 0.05)),

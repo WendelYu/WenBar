@@ -1,4 +1,7 @@
 import Cocoa
+import CoreImage
+import CoreMedia
+@preconcurrency import ScreenCaptureKit
 import SwiftUI
 import WenBarCore
 
@@ -14,25 +17,88 @@ enum ScrollCaptureOutputAction {
 @Observable
 final class ScrollCaptureState {
     var stitchedFramesCount: Int = 1
+    var totalPixelWidth: Int = 0
     var totalPixelHeight: Int = 0
-    var statusText: String = "请将鼠标移入蓝框内，向下匀速滚动滚轮…"
-    var previewImage: CGImage?
+    var receivedLiveFrames: Int = 0
+    var statusText: String = "正在启动长截图流…"
+    var isWarning: Bool = false
+    var isAutoScrolling: Bool = false
     var isLimitReached: Bool = false
+    var previewStitchedImage: CGImage?
+    var previewVersion: Int = 0
 }
 
 private struct ScrollBorderOverlayView: View {
+    @Bindable var state: ScrollCaptureState
+
     var body: some View {
         RoundedRectangle(cornerRadius: 4, style: .continuous)
             .strokeBorder(
                 style: StrokeStyle(lineWidth: 2.5, dash: [8, 5])
             )
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(state.isWarning ? Color.orange : Color.accentColor)
             .background(Color.clear)
+    }
+}
+
+private struct ScrollLivePreviewView: View {
+    @Bindable var state: ScrollCaptureState
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(state.isWarning ? Color.orange : (state.receivedLiveFrames > 0 ? Color.green : Color.yellow))
+                    .frame(width: 7, height: 7)
+                Text("实时长图预览")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("\(state.totalPixelHeight)px")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.cyan)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        if let img = state.previewStitchedImage {
+                            Image(decorative: img, scale: 2.0)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: .infinity)
+                        }
+                        Color.clear
+                            .frame(height: 1)
+                            .id("scroll-preview-bottom")
+                    }
+                }
+                .scrollIndicators(.visible)
+                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .onChange(of: state.previewVersion) { _, _ in
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo("scroll-preview-bottom", anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.92)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.38), radius: 10, x: 0, y: 4)
+        )
     }
 }
 
 private struct ScrollControlBarView: View {
     @Bindable var state: ScrollCaptureState
+    let onToggleAutoScroll: () -> Void
     let onOCR: () -> Void
     let onPin: () -> Void
     let onSave: () -> Void
@@ -40,116 +106,493 @@ private struct ScrollControlBarView: View {
     let onCancel: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            if let preview = state.previewImage {
-                Image(decorative: preview, scale: 2.0)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 28, height: 34)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.75)
-                    )
-            } else {
-                Image(systemName: "arrow.up.and.down.text.horizontal")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: state.isWarning ? "exclamationmark.triangle.fill" : "arrow.up.and.down.text.horizontal")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(state.isWarning ? Color.orange : Color.cyan)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("滚动长截图")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text("已拼接 \(state.stitchedFramesCount) 段 · \(state.totalPixelHeight) px")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.cyan)
-                }
                 Text(state.statusText)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.76))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(state.isWarning ? Color.orange : Color.white.opacity(0.92))
                     .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Text("已拼接 \(state.stitchedFramesCount) 段 · \(state.totalPixelWidth)×\(state.totalPixelHeight)px")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.75))
             }
 
-            Spacer(minLength: 6)
+            HStack(spacing: 6) {
+                labeledActionBtn(
+                    icon: state.isAutoScrolling ? "stop.circle.fill" : "play.circle.fill",
+                    title: state.isAutoScrolling ? "停止滚动" : "自动滚动",
+                    tint: state.isAutoScrolling ? .orange : .cyan,
+                    action: onToggleAutoScroll
+                )
 
-            Group {
-                iconBtn("text.viewfinder", tip: "OCR 识字", action: onOCR)
-                iconBtn("pin.fill", tip: "贴图置顶", action: onPin)
-                iconBtn("square.and.arrow.down", tip: "保存长图", action: onSave)
-                iconBtn("xmark", tip: "取消 (Esc)", action: onCancel)
-            }
+                labeledActionBtn(icon: "text.viewfinder", title: "长图 OCR", tint: .purple, action: onOCR)
+                labeledActionBtn(icon: "pin.fill", title: "贴图", tint: .orange, action: onPin)
+                labeledActionBtn(icon: "square.and.arrow.down", title: "保存", tint: .white, action: onSave)
 
-            Button(action: onCopy) {
-                HStack(spacing: 3) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .bold))
-                    Text("完成复制")
-                        .font(.system(size: 11, weight: .semibold))
+                Spacer(minLength: 8)
+
+                Button(action: onCancel) {
+                    Text("取消")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(Color.green.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .buttonStyle(.plain)
+
+                Button(action: onCopy) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("完成并复制")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 26)
+                    .background(Color.green.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.94)))
+                .fill(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.95)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
                 )
-                .shadow(color: .black.opacity(0.4), radius: 12, x: 0, y: 4)
+                .shadow(color: .black.opacity(0.42), radius: 12, x: 0, y: 4)
         )
         .fixedSize()
     }
 
-    private func iconBtn(_ name: String, tip: String, action: @escaping () -> Void) -> some View {
+    private func labeledActionBtn(
+        icon: String,
+        title: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Image(systemName: name)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.9))
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(tip)
     }
 }
 
-/// Zero-Accessibility manual scrolling long-screenshot controller.
-/// Uses a click-through outline frame while sampling via ScreenCaptureKit and stitching with `ScrollStitchPlanner`.
-@MainActor
-final class ScrollCaptureController {
-    private struct StitchedSlice {
-        let image: CGImage
+/// Off-main-actor serial frame stitcher driven by 24fps `SCStream` (with cached-filter `SCScreenshotManager` fallback).
+/// Seeds frame 0 directly from the first live frame so all frames share 100% identical pixel dimensions & alignment.
+private final class ScrollStreamStitcher: NSObject, SCStreamOutput, @unchecked Sendable {
+    struct ProgressUpdate: Sendable {
+        let framesCount: Int
+        let receivedLiveFrames: Int
+        let totalWidth: Int
+        let totalHeight: Int
+        let status: String
+        let isWarning: Bool
+        let isLimitReached: Bool
+        let previewImage: CGImage?
     }
 
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let maxStitchedPixelHeight = 18_000
+
+    private var slices: [CGImage] = []
+    private var anchorFrame: CGImage
+    private var anchorCoarseSig: ScrollFrameSignature?
+    private var anchorFullResSig: ScrollFrameSignature?
+    private var latestFrame: CGImage
+    private var hasSeededFromLiveStream = false
+    private var liveFrameCounter = 0
+
+    private var baseWidthPx: Int
+    private var baseHeightPx: Int
+    private var detectedBottomStaticPx: Int = 0
+    private var totalBodyHeightPx: Int
+    private var unmatchedMovingStreak: Int = 0
+    private var stationaryStreak: Int = 0
+    private var lastPreviewAt: CFAbsoluteTime = 0
+
+    let onProgress: @Sendable (ProgressUpdate) -> Void
+    let onReachedBottomDuringAutoScroll: @Sendable () -> Void
+
+    var isAutoScrollingFlag = false
+
+    init(
+        seedFrame: CGImage,
+        onProgress: @escaping @Sendable (ProgressUpdate) -> Void,
+        onReachedBottomDuringAutoScroll: @escaping @Sendable () -> Void
+    ) {
+        self.baseWidthPx = seedFrame.width
+        self.baseHeightPx = seedFrame.height
+        self.slices = [seedFrame]
+        self.anchorFrame = seedFrame
+        self.latestFrame = seedFrame
+        self.totalBodyHeightPx = seedFrame.height
+        self.onProgress = onProgress
+        self.onReachedBottomDuringAutoScroll = onReachedBottomDuringAutoScroll
+        super.init()
+        self.anchorCoarseSig = Self.makeCoarseSignature(from: seedFrame)
+        self.anchorFullResSig = Self.makeFullHeightSignature(from: seedFrame)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+
+        // Skip idle/blank/suspended status notifications from WindowServer
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if totalBodyHeightPx >= maxStitchedPixelHeight { return }
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let frame = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        ingestLiveFrame(frame)
+    }
+
+    /// Accepts a live `CGImage` either from `SCStream` or from the cached-filter `SCScreenshotManager` fallback.
+    func ingestLiveFrame(_ rawFrame: CGImage) {
+        if totalBodyHeightPx >= maxStitchedPixelHeight { return }
+        liveFrameCounter += 1
+
+        // Re-seed from the very first live frame so frame 0 and frame 1..N have 100% identical
+        // width, height, color space, and sourceRect alignment (eliminating 1px rounding mismatches!).
+        if !hasSeededFromLiveStream {
+            hasSeededFromLiveStream = true
+            baseWidthPx = rawFrame.width
+            baseHeightPx = rawFrame.height
+            slices = [rawFrame]
+            anchorFrame = rawFrame
+            latestFrame = rawFrame
+            totalBodyHeightPx = rawFrame.height
+            detectedBottomStaticPx = 0
+            anchorCoarseSig = Self.makeCoarseSignature(from: rawFrame)
+            anchorFullResSig = Self.makeFullHeightSignature(from: rawFrame)
+
+            onProgress(ProgressUpdate(
+                framesCount: 1,
+                receivedLiveFrames: liveFrameCounter,
+                totalWidth: baseWidthPx,
+                totalHeight: totalBodyHeightPx,
+                status: "长截图流已就绪 — 请在蓝框内向下滚动滚轮，或点击「自动滚动」",
+                isWarning: false,
+                isLimitReached: false,
+                previewImage: rawFrame
+            ))
+            return
+        }
+
+        // Normalize any rare 1-2px dimension drift cleanly rather than silently dropping frames.
+        guard let workingFrame = normalizeFrame(rawFrame, targetW: baseWidthPx, targetH: baseHeightPx) else {
+            return
+        }
+
+        guard let prevCoarse = anchorCoarseSig,
+              let newCoarse = Self.makeCoarseSignature(from: workingFrame) else {
+            return
+        }
+
+        let verticalScaleRatio = Double(workingFrame.height) / Double(max(1, newCoarse.height))
+        let minRows = max(2, Int(round(6.0 / max(0.5, verticalScaleRatio))))
+
+        guard let match = ScrollStitchPlanner.matchDownwardScroll(
+            previous: prevCoarse,
+            current: newCoarse,
+            minShiftRows: minRows,
+            maxMeanDiff: 18.0
+        ) else {
+            let maxRowDiff = Self.maxSampledRowDiff(prevCoarse, newCoarse)
+            if maxRowDiff < 10 {
+                stationaryStreak += 1
+                unmatchedMovingStreak = 0
+                if isAutoScrollingFlag && stationaryStreak >= 20 {
+                    stationaryStreak = 0
+                    onReachedBottomDuringAutoScroll()
+                }
+            } else {
+                stationaryStreak = 0
+                unmatchedMovingStreak += 1
+                if unmatchedMovingStreak == 8 {
+                    onProgress(ProgressUpdate(
+                        framesCount: slices.count,
+                        receivedLiveFrames: liveFrameCounter,
+                        totalWidth: baseWidthPx,
+                        totalHeight: totalBodyHeightPx + detectedBottomStaticPx,
+                        status: "滚动偏快或方向向上，请放慢速度向下匀速滚动",
+                        isWarning: true,
+                        isLimitReached: false,
+                        previewImage: nil
+                    ))
+                }
+            }
+            return
+        }
+
+        stationaryStreak = 0
+        unmatchedMovingStreak = 0
+
+        let coarseShiftPx = max(4, Int(round(Double(match.shiftRows) * verticalScaleRatio)))
+        let topStaticPx = Int(round(Double(match.topStaticRows) * verticalScaleRatio))
+        let bottomStaticPx = Int(round(Double(match.bottomStaticRows) * verticalScaleRatio))
+
+        // 1px exact full-resolution seam refinement so stitched text lines never tear or double!
+        let newFullResSig = Self.makeFullHeightSignature(from: workingFrame)
+        let exactShiftPx: Int
+        if let prevFull = anchorFullResSig, let currFull = newFullResSig {
+            exactShiftPx = ScrollStitchPlanner.refineExactShift(
+                previous: prevFull,
+                current: currFull,
+                estimatedShift: coarseShiftPx,
+                contentTop: topStaticPx,
+                contentBottom: max(topStaticPx + 24, workingFrame.height - bottomStaticPx),
+                searchRadius: max(4, Int(ceil(verticalScaleRatio * 1.5)))
+            )
+        } else {
+            exactShiftPx = coarseShiftPx
+        }
+
+        let dynamicBottomY = max(topStaticPx + 6, workingFrame.height - bottomStaticPx)
+        let stripStartY = max(topStaticPx, dynamicBottomY - exactShiftPx)
+        let stripHeight = dynamicBottomY - stripStartY
+        guard stripHeight >= 4 else { return }
+
+        // Trim sticky footer out of initial seed frame once we detect a real sticky footer.
+        if slices.count == 1 && bottomStaticPx > 4 {
+            let trimmedH = max(8, slices[0].height - bottomStaticPx)
+            if let trimmed = slices[0].cropping(to: CGRect(x: 0, y: 0, width: baseWidthPx, height: trimmedH)) {
+                slices[0] = trimmed
+                totalBodyHeightPx = trimmed.height
+            }
+        }
+
+        guard let newStrip = workingFrame.cropping(
+            to: CGRect(x: 0, y: stripStartY, width: baseWidthPx, height: stripHeight)
+        ) else {
+            return
+        }
+
+        slices.append(newStrip)
+        detectedBottomStaticPx = bottomStaticPx
+        totalBodyHeightPx += newStrip.height
+        anchorFrame = workingFrame
+        anchorCoarseSig = newCoarse
+        anchorFullResSig = newFullResSig
+        latestFrame = workingFrame
+
+        let limitHit = totalBodyHeightPx >= maxStitchedPixelHeight
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldRebuildPreview = limitHit || slices.count <= 3 || (now - lastPreviewAt >= 0.14)
+        var preview: CGImage? = nil
+        if shouldRebuildPreview {
+            lastPreviewAt = now
+            preview = compositePreviewImage(maxWidth: 320)
+        }
+
+        let status = limitHit
+            ? "已达单次长图最大高度（\(maxStitchedPixelHeight) px），请点击「完成并复制」"
+            : "无缝拼接中… 继续向下滚动或随时点击「完成并复制」"
+
+        onProgress(ProgressUpdate(
+            framesCount: slices.count,
+            receivedLiveFrames: liveFrameCounter,
+            totalWidth: baseWidthPx,
+            totalHeight: totalBodyHeightPx + detectedBottomStaticPx,
+            status: status,
+            isWarning: false,
+            isLimitReached: limitHit,
+            previewImage: preview
+        ))
+    }
+
+    func hasReceivedLiveFrames() -> Bool {
+        liveFrameCounter > 0
+    }
+
+    func buildFinalStitchedImage() -> CGImage? {
+        compositeImage(targetWidth: baseWidthPx)
+    }
+
+    private func normalizeFrame(_ image: CGImage, targetW: Int, targetH: Int) -> CGImage? {
+        if image.width == targetW && image.height == targetH {
+            return image
+        }
+        if image.width >= targetW && image.height >= targetH {
+            return image.cropping(to: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        }
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage()
+    }
+
+    private func compositePreviewImage(maxWidth: Int) -> CGImage? {
+        let previewW = min(maxWidth, max(80, baseWidthPx))
+        return compositeImage(targetWidth: previewW)
+    }
+
+    private func compositeImage(targetWidth: Int) -> CGImage? {
+        guard !slices.isEmpty else { return nil }
+        if slices.count == 1 && targetWidth == baseWidthPx {
+            return slices[0]
+        }
+
+        var allSlices = slices
+        if detectedBottomStaticPx > 4 {
+            let footerY = max(0, latestFrame.height - detectedBottomStaticPx)
+            let footerH = latestFrame.height - footerY
+            if footerH > 0, let footer = latestFrame.cropping(to: CGRect(x: 0, y: footerY, width: baseWidthPx, height: footerH)) {
+                allSlices.append(footer)
+            }
+        }
+
+        let rawTotalHeight = min(maxStitchedPixelHeight, allSlices.reduce(0) { $0 + $1.height })
+        guard rawTotalHeight > 0, baseWidthPx > 0 else { return allSlices.first }
+
+        let scale = CGFloat(targetWidth) / CGFloat(baseWidthPx)
+        let outW = max(1, targetWidth)
+        let outH = max(1, Int(round(CGFloat(rawTotalHeight) * scale)))
+
+        let colorSpace = allSlices[0].colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return allSlices.first
+        }
+
+        ctx.interpolationQuality = (targetWidth == baseWidthPx) ? .high : .low
+
+        var currentTopRawY = 0
+        for slice in allSlices {
+            let remaining = rawTotalHeight - currentTopRawY
+            guard remaining > 0 else { break }
+            let drawRawH = min(slice.height, remaining)
+            let scaledH = CGFloat(drawRawH) * scale
+            let cgY = CGFloat(outH) - (CGFloat(currentTopRawY) * scale) - scaledH
+            ctx.draw(slice, in: CGRect(x: 0, y: cgY, width: CGFloat(outW), height: scaledH))
+            currentTopRawY += drawRawH
+        }
+        return ctx.makeImage()
+    }
+
+    private static func maxSampledRowDiff(_ a: ScrollFrameSignature, _ b: ScrollFrameSignature) -> Int {
+        guard a.width == b.width, a.height == b.height, a.rows.count == b.rows.count else { return 255 }
+        var maxD = 0
+        let step = max(1, a.rows.count / 1500)
+        var i = 0
+        while i < a.rows.count {
+            let d = abs(Int(a.rows[i]) - Int(b.rows[i]))
+            if d > maxD { maxD = d }
+            i += step
+        }
+        return maxD
+    }
+
+    /// Coarse grayscale signature (middle 78% horizontal band ignoring scrollbar, max 360 rows tall).
+    private static func makeCoarseSignature(from image: CGImage) -> ScrollFrameSignature? {
+        let cropX = Int(Double(image.width) * 0.10)
+        let cropW = max(8, Int(Double(image.width) * 0.78))
+        guard let middle = image.cropping(to: CGRect(x: cropX, y: 0, width: cropW, height: image.height)) else {
+            return nil
+        }
+
+        let sigW = min(96, cropW)
+        let sigH = max(32, min(360, image.height / 2))
+        return renderGraySignature(from: middle, width: sigW, height: sigH)
+    }
+
+    /// Full vertical-resolution narrow grayscale strip (width=64, height=exact pixel height) for 1px seam refinement.
+    private static func makeFullHeightSignature(from image: CGImage) -> ScrollFrameSignature? {
+        let cropX = Int(Double(image.width) * 0.12)
+        let cropW = max(8, Int(Double(image.width) * 0.74))
+        guard let middle = image.cropping(to: CGRect(x: cropX, y: 0, width: cropW, height: image.height)) else {
+            return nil
+        }
+        let sigW = min(64, cropW)
+        return renderGraySignature(from: middle, width: sigW, height: image.height)
+    }
+
+    private static func renderGraySignature(from image: CGImage, width: Int, height: Int) -> ScrollFrameSignature? {
+        guard width > 0, height > 0 else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ScrollFrameSignature(width: width, height: height, rows: pixels)
+    }
+}
+
+/// Real-time 24fps `SCStream` scrolling capture controller with live stitched preview panel,
+/// cached-filter fallback watchdog, and optional Accessibility-powered one-click auto-scrolling.
+@MainActor
+final class ScrollCaptureController {
     private let state = ScrollCaptureState()
     private var borderPanel: NSPanel?
+    private var previewPanel: NSPanel?
     private var controlPanel: NSPanel?
-    private var captureTask: Task<Void, Never>?
+
+    private var stream: SCStream?
+    private var stitcher: ScrollStreamStitcher?
+    private let streamQueue = DispatchQueue(label: "com.wenbar.scroll-capture.stream", qos: .userInteractive)
+
+    private var fallbackPollingTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var autoScrollTask: Task<Void, Never>?
     private var escapeMonitor: Any?
 
-    private var displayID: CGDirectDisplayID = 0
-    private var regionCGLocalRect: CGRect = .zero
+    private var regionCGGlobalCenter: CGPoint = .zero
     private var scaleFactor: CGFloat = 2.0
-    private var colorSpaceOption: ScreenshotColorSpaceOption = .sRGB
-
-    private var slices: [StitchedSlice] = []
-    private var lastFrame: CGImage?
-    private var lastSignature: ScrollFrameSignature?
-    private var detectedTopStaticPx: Int = 0
-    private var detectedBottomStaticPx: Int = 0
-    private var totalBodyHeightPx: Int = 0
-    private var baseWidthPx: Int = 0
-
-    private let maxStitchedPixelHeight = 16_000
     private var onComplete: ((ScrollCaptureOutputAction) -> Void)?
 
     var isActive: Bool {
@@ -164,70 +607,303 @@ final class ScrollCaptureController {
     ) {
         stop()
 
-        self.displayID = snapshot.displayID
-        self.regionCGLocalRect = selectionRect
-        self.scaleFactor = snapshot.scaleFactor
-        self.colorSpaceOption = colorSpace
-        self.onComplete = onComplete
+        // Snap selectionRect cleanly to integer display points so SCStream sourceRect has zero subpixel blur
+        let snappedRect = CGRect(
+            x: max(0, floor(selectionRect.origin.x)),
+            y: max(0, floor(selectionRect.origin.y)),
+            width: max(20, min(snapshot.cgFrame.width - floor(selectionRect.origin.x), floor(selectionRect.width))),
+            height: max(40, min(snapshot.cgFrame.height - floor(selectionRect.origin.y), floor(selectionRect.height)))
+        )
 
-        // Seed first frame directly from initial cropped selection
+        self.scaleFactor = snapshot.scaleFactor
+        self.onComplete = onComplete
+        self.regionCGGlobalCenter = CGPoint(
+            x: snapshot.cgFrame.origin.x + snappedRect.midX,
+            y: snapshot.cgFrame.origin.y + snappedRect.midY
+        )
+
         guard let initialCrop = ScreenshotRenderer.cropImage(
             snapshot.image,
             displaySize: snapshot.appKitFrame.size,
-            selectionRect: selectionRect
+            selectionRect: snappedRect
         ) else {
             onComplete(.cancel)
             return
         }
 
-        self.baseWidthPx = initialCrop.width
-        self.slices = [StitchedSlice(image: initialCrop)]
-        self.lastFrame = initialCrop
-        self.lastSignature = Self.makeSignature(from: initialCrop)
-        self.detectedTopStaticPx = 0
-        self.detectedBottomStaticPx = 0
-        self.totalBodyHeightPx = initialCrop.height
-
         state.stitchedFramesCount = 1
+        state.receivedLiveFrames = 0
+        state.totalPixelWidth = initialCrop.width
         state.totalPixelHeight = initialCrop.height
-        state.statusText = "请将鼠标移入虚线框内，向下匀速滚动滚轮…"
-        state.previewImage = initialCrop
+        state.statusText = "正在启动长截图流…"
+        state.isWarning = false
+        state.isAutoScrolling = false
         state.isLimitReached = false
+        state.previewStitchedImage = initialCrop
+        state.previewVersion = 1
 
-        // Compute AppKit screen frame for the selected region
         let screenRect = CGRect(
-            x: snapshot.appKitFrame.origin.x + selectionRect.origin.x,
-            y: snapshot.appKitFrame.maxY - selectionRect.maxY,
-            width: selectionRect.width,
-            height: selectionRect.height
+            x: snapshot.appKitFrame.origin.x + snappedRect.origin.x,
+            y: snapshot.appKitFrame.maxY - snappedRect.maxY,
+            width: snappedRect.width,
+            height: snappedRect.height
         )
 
         setupBorderPanel(around: screenRect)
+        setupPreviewPanel(beside: screenRect, in: snapshot.appKitFrame)
         setupControlPanel(anchoredTo: screenRect, in: snapshot.appKitFrame)
         installEscapeMonitor()
-        startPollingLoop()
+
+        let stitcher = ScrollStreamStitcher(
+            seedFrame: initialCrop,
+            onProgress: { [weak self] update in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.state.stitchedFramesCount = update.framesCount
+                    self.state.receivedLiveFrames = update.receivedLiveFrames
+                    self.state.totalPixelWidth = update.totalWidth
+                    self.state.totalPixelHeight = update.totalHeight
+                    self.state.statusText = update.status
+                    self.state.isWarning = update.isWarning
+                    self.state.isLimitReached = update.isLimitReached
+                    if let preview = update.previewImage {
+                        self.state.previewStitchedImage = preview
+                        self.state.previewVersion += 1
+                    }
+                    if update.isLimitReached {
+                        self.stopAutoScroll()
+                    }
+                }
+            },
+            onReachedBottomDuringAutoScroll: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.stopAutoScroll()
+                    self.state.statusText = "已自动滚动到底部，点击「完成并复制」即可保存长图"
+                    self.state.isWarning = false
+                }
+            }
+        )
+        self.stitcher = stitcher
+
+        let targetDisplayID = snapshot.displayID
+        let targetScale = snapshot.scaleFactor
+
+        Task { [weak self] in
+            await self?.startCapturePipeline(
+                displayID: targetDisplayID,
+                localRect: snappedRect,
+                scaleFactor: targetScale,
+                colorSpace: colorSpace,
+                outputDelegate: stitcher
+            )
+        }
     }
 
     func stop() {
-        captureTask?.cancel()
-        captureTask = nil
+        stopAutoScroll()
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        fallbackPollingTask?.cancel()
+        fallbackPollingTask = nil
+
+        if let activeStream = stream {
+            stream = nil
+            Task.detached {
+                try? await activeStream.stopCapture()
+            }
+        }
+        stitcher = nil
+
         if let escapeMonitor {
             NSEvent.removeMonitor(escapeMonitor)
             self.escapeMonitor = nil
         }
+
         borderPanel?.orderOut(nil)
         borderPanel?.close()
         borderPanel = nil
+
+        previewPanel?.orderOut(nil)
+        previewPanel?.close()
+        previewPanel = nil
 
         controlPanel?.orderOut(nil)
         controlPanel?.close()
         controlPanel = nil
 
-        slices.removeAll()
-        lastFrame = nil
-        lastSignature = nil
-        state.previewImage = nil
+        state.previewStitchedImage = nil
     }
+
+    private func startCapturePipeline(
+        displayID: CGDirectDisplayID,
+        localRect: CGRect,
+        scaleFactor: CGFloat,
+        colorSpace: ScreenshotColorSpaceOption,
+        outputDelegate: ScrollStreamStitcher
+    ) async {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+                state.statusText = "未能启动长截图：未找到目标显示器"
+                state.isWarning = true
+                return
+            }
+
+            // Exclude our entire WenBar process so border/preview/control panels can NEVER contaminate frames!
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownApps = content.applications.filter { $0.processID == ownPID }
+            let filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
+
+            let config = SCStreamConfiguration()
+            config.sourceRect = localRect
+            let rawW = max(2, Int(round(localRect.width * scaleFactor)))
+            let rawH = max(2, Int(round(localRect.height * scaleFactor)))
+            config.width = rawW - (rawW % 2)
+            config.height = rawH - (rawH % 2)
+            // CRITICAL: scalesToFit MUST be true when sourceRect is set so sourceRect maps edge-to-edge into width×height!
+            config.scalesToFit = true
+            config.showsCursor = false
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 24)
+            config.queueDepth = 4
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = (colorSpace == .displayP3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+
+            let newStream = SCStream(filter: filter, configuration: config, delegate: nil)
+            try newStream.addStreamOutput(outputDelegate, type: .screen, sampleHandlerQueue: streamQueue)
+            try await newStream.startCapture()
+            self.stream = newStream
+
+            // Watchdog: if SCStream delivers 0 frames within 750ms (e.g. static screen waiting for first dirty rect
+            // or virtual display quirk), grab an immediate seed frame & start cached-filter fallback polling cleanly.
+            watchdogTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(750))
+                guard !Task.isCancelled, let self, self.isActive else { return }
+                let gotFrames: Bool = self.streamQueue.sync { outputDelegate.hasReceivedLiveFrames() }
+                if !gotFrames {
+                    if let stalled = self.stream {
+                        self.stream = nil
+                        Task.detached { try? await stalled.stopCapture() }
+                    }
+                    self.startCachedFilterFallbackPolling(filter: filter, config: config, outputDelegate: outputDelegate)
+                }
+            }
+        } catch {
+            // If SCStream fails to start, fall back cleanly to cached-filter SCScreenshotManager polling
+            state.statusText = "已切换兼容采样模式 — 请向下匀速滚动滚轮"
+            state.isWarning = false
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                if let scDisplay = content.displays.first(where: { $0.displayID == displayID }) {
+                    let ownPID = ProcessInfo.processInfo.processIdentifier
+                    let ownApps = content.applications.filter { $0.processID == ownPID }
+                    let filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
+                    let config = SCStreamConfiguration()
+                    config.sourceRect = localRect
+                    let rawW = max(2, Int(round(localRect.width * scaleFactor)))
+                    let rawH = max(2, Int(round(localRect.height * scaleFactor)))
+                    config.width = rawW - (rawW % 2)
+                    config.height = rawH - (rawH % 2)
+                    config.scalesToFit = true
+                    config.showsCursor = false
+                    config.captureResolution = .best
+                    config.pixelFormat = kCVPixelFormatType_32BGRA
+                    config.colorSpaceName = (colorSpace == .displayP3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+                    startCachedFilterFallbackPolling(filter: filter, config: config, outputDelegate: outputDelegate)
+                }
+            } catch {
+                state.statusText = "长截图启动失败：\(error.localizedDescription)"
+                state.isWarning = true
+            }
+        }
+    }
+
+    private struct CachedCaptureBox: @unchecked Sendable {
+        let filter: SCContentFilter
+        let config: SCStreamConfiguration
+    }
+
+    /// Ultra-lightweight fallback reusing the single pre-built `SCContentFilter` (~15-20ms per frame, zero window enumeration).
+    private func startCachedFilterFallbackPolling(
+        filter: SCContentFilter,
+        config: SCStreamConfiguration,
+        outputDelegate: ScrollStreamStitcher
+    ) {
+        fallbackPollingTask?.cancel()
+        let box = CachedCaptureBox(filter: filter, config: config)
+        let queue = streamQueue
+
+        fallbackPollingTask = Task.detached(priority: .userInitiated) {
+            while !Task.isCancelled {
+                if let frame = try? await SCScreenshotManager.captureImage(
+                    contentFilter: box.filter,
+                    configuration: box.config
+                ) {
+                    queue.async {
+                        outputDelegate.ingestLiveFrame(frame)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+        }
+    }
+
+    // MARK: - Optional Auto-Scroll (uses Accessibility only when user clicks "自动滚动")
+
+    private func toggleAutoScroll() {
+        if state.isAutoScrolling {
+            stopAutoScroll()
+            state.statusText = "已暂停自动滚动，可继续手动滚动或点击「完成并复制」"
+            return
+        }
+
+        guard AccessibilityElementInspector.isTrusted() else {
+            state.statusText = "「自动滚动」需要辅助功能权限（也可直接用鼠标滚轮手动拼接）"
+            state.isWarning = true
+            _ = AccessibilityElementInspector.requestPermissionAndOpenSettings()
+            return
+        }
+
+        state.isAutoScrolling = true
+        state.isWarning = false
+        state.statusText = "正在自动匀速滚动拼接… 点击「停止滚动」或按 Esc 停止"
+
+        let centerCG = regionCGGlobalCenter
+        streamQueue.async { [weak stitcher] in
+            stitcher?.isAutoScrollingFlag = true
+        }
+
+        CGWarpMouseCursorPosition(centerCG)
+
+        autoScrollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(70))
+                guard !Task.isCancelled, let self, self.state.isAutoScrolling else { break }
+                if let scrollEvent = CGEvent(
+                    scrollWheelEvent2Source: nil,
+                    units: .pixel,
+                    wheelCount: 1,
+                    wheel1: -32,
+                    wheel2: 0,
+                    wheel3: 0
+                ) {
+                    scrollEvent.location = centerCG
+                    scrollEvent.post(tap: .cghidEventTap)
+                }
+            }
+        }
+    }
+
+    private func stopAutoScroll() {
+        autoScrollTask?.cancel()
+        autoScrollTask = nil
+        state.isAutoScrolling = false
+        streamQueue.async { [weak stitcher] in
+            stitcher?.isAutoScrollingFlag = false
+        }
+    }
+
+    // MARK: - Floating Panels Setup
 
     private func setupBorderPanel(around screenRect: CGRect) {
         let frame = screenRect.insetBy(dx: -3, dy: -3)
@@ -245,14 +921,51 @@ final class ScrollCaptureController {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.contentView = NSHostingView(rootView: ScrollBorderOverlayView())
+        panel.contentView = NSHostingView(rootView: ScrollBorderOverlayView(state: state))
         panel.orderFrontRegardless()
         self.borderPanel = panel
+    }
+
+    private func setupPreviewPanel(beside screenRect: CGRect, in displayFrame: CGRect) {
+        let previewW: CGFloat = 176
+        let previewH: CGFloat = min(max(220, screenRect.height), min(540, displayFrame.height - 90))
+        let gap: CGFloat = 12
+
+        var x = screenRect.maxX + gap
+        if x + previewW + 10 > displayFrame.maxX {
+            let leftX = screenRect.minX - previewW - gap
+            if leftX >= displayFrame.minX + 10 {
+                x = leftX
+            } else {
+                x = displayFrame.maxX - previewW - 14
+            }
+        }
+        var y = screenRect.maxY - previewH
+        y = max(displayFrame.minY + 70, min(y, displayFrame.maxY - previewH - 12))
+
+        let panel = NSPanel(
+            contentRect: CGRect(x: round(x), y: round(y), width: previewW, height: round(previewH)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: ScrollLivePreviewView(state: state))
+        panel.orderFrontRegardless()
+        self.previewPanel = panel
     }
 
     private func setupControlPanel(anchoredTo screenRect: CGRect, in displayFrame: CGRect) {
         let controls = ScrollControlBarView(
             state: state,
+            onToggleAutoScroll: { [weak self] in self?.toggleAutoScroll() },
             onOCR: { [weak self] in self?.finish(with: .ocr) },
             onPin: { [weak self] in self?.finish(with: .pin) },
             onSave: { [weak self] in self?.finish(with: .save) },
@@ -297,101 +1010,12 @@ final class ScrollCaptureController {
 
     private func installEscapeMonitor() {
         escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape
+            if event.keyCode == 53 {
                 Task { @MainActor in
                     self?.finish(with: .cancel)
                 }
             }
         }
-    }
-
-    private var ownWindowIDs: Set<CGWindowID> {
-        var ids: Set<CGWindowID> = []
-        if let n = borderPanel?.windowNumber, n > 0 { ids.insert(CGWindowID(n)) }
-        if let n = controlPanel?.windowNumber, n > 0 { ids.insert(CGWindowID(n)) }
-        return ids
-    }
-
-    private func startPollingLoop() {
-        let targetDisplay = displayID
-        let targetRect = regionCGLocalRect
-        let targetScale = scaleFactor
-        let targetColorSpace = colorSpaceOption
-
-        captureTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(130))
-                guard !Task.isCancelled, let self else { break }
-                if self.totalBodyHeightPx >= self.maxStitchedPixelHeight {
-                    self.state.isLimitReached = true
-                    self.state.statusText = "已达单次长图最大高度（\(self.maxStitchedPixelHeight) px），请点击完成"
-                    break
-                }
-
-                let excluded = self.ownWindowIDs
-                do {
-                    let frame = try await ScreenCaptureService.captureRegion(
-                        displayID: targetDisplay,
-                        localRect: targetRect,
-                        scaleFactor: targetScale,
-                        colorSpace: targetColorSpace,
-                        excludingWindowIDs: excluded
-                    )
-                    guard !Task.isCancelled else { break }
-                    self.processIncomingFrame(frame)
-                } catch {
-                    // Transient frame drop; continue polling cleanly
-                    continue
-                }
-            }
-        }
-    }
-
-    private func processIncomingFrame(_ newFrame: CGImage) {
-        guard newFrame.width == baseWidthPx,
-              let prevSig = lastSignature,
-              let newSig = Self.makeSignature(from: newFrame) else {
-            return
-        }
-
-        let verticalScaleRatio = Double(newFrame.height) / Double(max(1, newSig.height))
-        guard let match = ScrollStitchPlanner.matchDownwardScroll(previous: prevSig, current: newSig) else {
-            return
-        }
-
-        let shiftPx = max(2, Int(round(Double(match.shiftRows) * verticalScaleRatio)))
-        let topStaticPx = Int(round(Double(match.topStaticRows) * verticalScaleRatio))
-        let bottomStaticPx = Int(round(Double(match.bottomStaticRows) * verticalScaleRatio))
-
-        let dynamicBottomY = max(topStaticPx + 4, newFrame.height - bottomStaticPx)
-        let stripStartY = max(topStaticPx, dynamicBottomY - shiftPx)
-        let stripHeight = dynamicBottomY - stripStartY
-        guard stripHeight >= 2 else { return }
-
-        // On first detected sticky footer, trim the sticky footer out of the initial seed frame
-        if slices.count == 1 && bottomStaticPx > 4 {
-            let trimmedHeight = max(8, slices[0].image.height - bottomStaticPx)
-            if let trimmed = slices[0].image.cropping(to: CGRect(x: 0, y: 0, width: baseWidthPx, height: trimmedHeight)) {
-                slices[0] = StitchedSlice(image: trimmed)
-                totalBodyHeightPx = trimmed.height
-            }
-        }
-
-        guard let newStrip = newFrame.cropping(to: CGRect(x: 0, y: stripStartY, width: baseWidthPx, height: stripHeight)) else {
-            return
-        }
-
-        slices.append(StitchedSlice(image: newStrip))
-        detectedTopStaticPx = max(detectedTopStaticPx, topStaticPx)
-        detectedBottomStaticPx = bottomStaticPx
-        totalBodyHeightPx += newStrip.height
-        lastFrame = newFrame
-        lastSignature = newSig
-
-        state.stitchedFramesCount = slices.count
-        state.totalPixelHeight = totalBodyHeightPx + detectedBottomStaticPx
-        state.statusText = "正在自动拼接… 滚到底后点击「完成复制」"
-        state.previewImage = newFrame
     }
 
     private enum FinishKind {
@@ -408,7 +1032,10 @@ final class ScrollCaptureController {
             return
         }
 
-        let finalImage = compositeStitchedImage()
+        stopAutoScroll()
+        let finalImage: CGImage? = streamQueue.sync {
+            stitcher?.buildFinalStitchedImage()
+        }
         let scale = scaleFactor
         stop()
 
@@ -430,78 +1057,5 @@ final class ScrollCaptureController {
         case .cancel:
             handler?(.cancel)
         }
-    }
-
-    private func compositeStitchedImage() -> CGImage? {
-        guard !slices.isEmpty else { return nil }
-        if slices.count == 1 {
-            return slices[0].image
-        }
-
-        // Append sticky footer once from the last frame if one was detected
-        var finalSlices = slices.map(\.image)
-        if detectedBottomStaticPx > 4, let last = lastFrame {
-            let footerY = max(0, last.height - detectedBottomStaticPx)
-            let footerH = last.height - footerY
-            if footerH > 0, let footer = last.cropping(to: CGRect(x: 0, y: footerY, width: baseWidthPx, height: footerH)) {
-                finalSlices.append(footer)
-            }
-        }
-
-        let totalHeight = min(maxStitchedPixelHeight, finalSlices.reduce(0) { $0 + $1.height })
-        guard totalHeight > 0, baseWidthPx > 0 else { return finalSlices.first }
-
-        let colorSpace = finalSlices[0].colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: baseWidthPx,
-            height: totalHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return finalSlices.first
-        }
-
-        // Draw top-to-bottom in standard CG bottom-left coordinates
-        var currentTopY = 0
-        for slice in finalSlices {
-            let remaining = totalHeight - currentTopY
-            guard remaining > 0 else { break }
-            let drawH = min(slice.height, remaining)
-            let cgY = totalHeight - currentTopY - drawH
-            ctx.draw(slice, in: CGRect(x: 0, y: cgY, width: baseWidthPx, height: drawH))
-            currentTopY += drawH
-        }
-        return ctx.makeImage()
-    }
-
-    /// Downsamples the middle 78% horizontal band (ignoring scrollbar on right) into a fast grayscale signature.
-    private static func makeSignature(from image: CGImage) -> ScrollFrameSignature? {
-        let cropX = Int(Double(image.width) * 0.10)
-        let cropW = max(8, Int(Double(image.width) * 0.78))
-        guard let middle = image.cropping(to: CGRect(x: cropX, y: 0, width: cropW, height: image.height)) else {
-            return nil
-        }
-
-        let sigW = min(96, cropW)
-        let sigH = max(32, min(420, image.height / 2))
-        var pixels = [UInt8](repeating: 0, count: sigW * sigH)
-
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: sigW,
-            height: sigH,
-            bitsPerComponent: 8,
-            bytesPerRow: sigW,
-            space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
-            return nil
-        }
-        ctx.interpolationQuality = .low
-        ctx.draw(middle, in: CGRect(x: 0, y: 0, width: sigW, height: sigH))
-        return ScrollFrameSignature(width: sigW, height: sigH, rows: pixels)
     }
 }

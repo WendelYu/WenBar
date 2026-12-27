@@ -71,6 +71,7 @@ public struct OCRRecognitionOutput: Sendable, Equatable {
     public let tableTSVText: String
     public let durationMilliseconds: Int
     public let engineName: String
+    public let averageConfidence: Float
 
     public init(
         blocks: [OCRTextBlock],
@@ -81,7 +82,8 @@ public struct OCRRecognitionOutput: Sendable, Equatable {
         tableMarkdownText: String? = nil,
         tableTSVText: String? = nil,
         durationMilliseconds: Int,
-        engineName: String = "Apple Vision（本地离线）"
+        engineName: String = "Apple Vision（本地离线）",
+        averageConfidence: Float? = nil
     ) {
         self.blocks = blocks
         self.barcodes = barcodes
@@ -92,6 +94,13 @@ public struct OCRRecognitionOutput: Sendable, Equatable {
         self.tableTSVText = tableTSVText ?? rawLineText
         self.durationMilliseconds = durationMilliseconds
         self.engineName = engineName
+        if let averageConfidence {
+            self.averageConfidence = averageConfidence
+        } else if blocks.isEmpty {
+            self.averageConfidence = 0
+        } else {
+            self.averageConfidence = blocks.reduce(0) { $0 + $1.confidence } / Float(blocks.count)
+        }
     }
 
     public var isEmpty: Bool {
@@ -176,8 +185,44 @@ public enum OCRTextLayoutEngine {
             )
         }
 
-        // Sort top-to-bottom first, then group fragments on the same visual line.
-        let topSorted = nonEmpty.sorted {
+        let fullLines = buildVisualLines(from: nonEmpty)
+        let codeText = formatCodeLines(lines: fullLines)
+        let (mdTable, tsvTable) = formatTable(lines: fullLines)
+
+        // For Document reading order, detect clean two-column layouts (e.g. papers / side-by-side panels)
+        // so left column reads completely before right column instead of scrambling across columns.
+        if let split = splitTwoColumnDocument(nonEmpty) {
+            var docRawParts: [String] = []
+            var docMergedParts: [String] = []
+            for group in [split.header, split.left, split.right] where !group.isEmpty {
+                let gLines = buildVisualLines(from: group)
+                let gTexts = gLines.map { $0.joinedText() }
+                docRawParts.append(gTexts.joined(separator: "\n"))
+                docMergedParts.append(mergeParagraphs(lines: gLines, texts: gTexts))
+            }
+            return FormattedResult(
+                rawLineText: docRawParts.joined(separator: "\n\n"),
+                mergedParagraphText: docMergedParts.joined(separator: "\n\n"),
+                codeFormattedText: codeText,
+                tableMarkdownText: mdTable,
+                tableTSVText: tsvTable
+            )
+        }
+
+        let lineTexts = fullLines.map { $0.joinedText() }
+        let rawLineText = lineTexts.joined(separator: "\n")
+        let merged = mergeParagraphs(lines: fullLines, texts: lineTexts)
+        return FormattedResult(
+            rawLineText: rawLineText,
+            mergedParagraphText: merged,
+            codeFormattedText: codeText,
+            tableMarkdownText: mdTable,
+            tableTSVText: tsvTable
+        )
+    }
+
+    private static func buildVisualLines(from blocks: [OCRTextBlock]) -> [VisualLine] {
+        let topSorted = blocks.sorted {
             if abs($0.boundingBox.midY - $1.boundingBox.midY) > 0.002 {
                 return $0.boundingBox.midY < $1.boundingBox.midY
             }
@@ -205,22 +250,64 @@ public enum OCRTextLayoutEngine {
                 ))
             }
         }
-
         lines.sort { $0.minY < $1.minY }
+        return lines
+    }
 
-        let lineTexts = lines.map { $0.joinedText() }
-        let rawLineText = lineTexts.joined(separator: "\n")
+    private struct TwoColumnSplit {
+        let header: [OCRTextBlock]
+        let left: [OCRTextBlock]
+        let right: [OCRTextBlock]
+    }
 
-        let merged = mergeParagraphs(lines: lines, texts: lineTexts)
-        let codeText = formatCodeLines(lines: lines)
-        let (mdTable, tsvTable) = formatTable(lines: lines)
-        return FormattedResult(
-            rawLineText: rawLineText,
-            mergedParagraphText: merged,
-            codeFormattedText: codeText,
-            tableMarkdownText: mdTable,
-            tableTSVText: tsvTable
-        )
+    /// Detects a clean vertical gutter splitting a two-column document (only when both columns have multi-line paragraphs).
+    private static func splitTwoColumnDocument(_ blocks: [OCRTextBlock]) -> TwoColumnSplit? {
+        guard blocks.count >= 8 else { return nil }
+
+        // Sweep candidate gutter X positions across the central region [0.30, 0.70]
+        var bestGutterX: Double?
+        var bestGapWidth: Double = 0
+
+        for step in 30...70 {
+            let gx = Double(step) / 100.0
+            let crossing = blocks.filter { $0.boundingBox.minX < gx && $0.boundingBox.maxX > gx }
+            // Allow at most 2 full-width title/header blocks crossing the gutter near the very top
+            if crossing.count > 2 { continue }
+            if crossing.contains(where: { $0.boundingBox.minY > 0.25 }) { continue }
+
+            let leftSide = blocks.filter { $0.boundingBox.maxX <= gx }
+            let rightSide = blocks.filter { $0.boundingBox.minX >= gx }
+            guard leftSide.count >= 4, rightSide.count >= 4 else { continue }
+
+            let leftMaxX = leftSide.map(\.boundingBox.maxX).max() ?? 0
+            let rightMinX = rightSide.map(\.boundingBox.minX).min() ?? 1
+            let gap = rightMinX - leftMaxX
+            guard gap >= 0.045 else { continue }
+
+            // Ensure both columns actually span overlapping vertical ranges (not just left-aligned & right-aligned single lines)
+            let leftMinY = leftSide.map(\.boundingBox.minY).min() ?? 0
+            let leftMaxY = leftSide.map(\.boundingBox.maxY).max() ?? 0
+            let rightMinY = rightSide.map(\.boundingBox.minY).min() ?? 0
+            let rightMaxY = rightSide.map(\.boundingBox.maxY).max() ?? 0
+            let vOverlap = min(leftMaxY, rightMaxY) - max(leftMinY, rightMinY)
+            guard vOverlap >= 0.18 else { continue }
+
+            // Avoid splitting key-value tables: require left and right columns to each contain multi-word/longer lines
+            let leftAvgW = leftSide.map(\.boundingBox.width).reduce(0, +) / Double(leftSide.count)
+            let rightAvgW = rightSide.map(\.boundingBox.width).reduce(0, +) / Double(rightSide.count)
+            guard leftAvgW >= 0.16, rightAvgW >= 0.16 else { continue }
+
+            if gap > bestGapWidth {
+                bestGapWidth = gap
+                bestGutterX = (leftMaxX + rightMinX) * 0.5
+            }
+        }
+
+        guard let gutterX = bestGutterX else { return nil }
+        let header = blocks.filter { $0.boundingBox.minX < gutterX && $0.boundingBox.maxX > gutterX }
+        let left = blocks.filter { $0.boundingBox.maxX <= gutterX }
+        let right = blocks.filter { $0.boundingBox.minX >= gutterX }
+        return TwoColumnSplit(header: header, left: left, right: right)
     }
 
     /// Reconstructs relative left indentation for monospace code snippets from normalized X coordinates.

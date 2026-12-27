@@ -89,6 +89,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self?.updateService.checkForUpdates(silent: true)
             }
         }
+
+        if settingsStore.settings.enableScreenshotOCR && !launchedForBackgroundURL {
+            Task {
+                try? await Task.sleep(for: .milliseconds(1500))
+                VisionOCRService.warmUpInBackground()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

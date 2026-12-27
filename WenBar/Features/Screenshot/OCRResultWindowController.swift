@@ -119,7 +119,8 @@ private struct OCRResultView: View {
 
                 if let out = state.output {
                     let charCount = state.editableText.filter { !$0.isWhitespace }.count
-                    Text("\(out.engineName) · \(charCount) 字 · \(out.durationMilliseconds) ms")
+                    let confPct = Int(round(out.averageConfidence * 100))
+                    Text("\(out.engineName) · \(charCount) 字 · 置信度 \(confPct)% · \(out.durationMilliseconds) ms")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

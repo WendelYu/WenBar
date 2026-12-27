@@ -196,6 +196,7 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                     self?.window?.makeFirstResponder(self)
                 }
             },
+            onScrollCapture: { [weak self] in self?.finishWithScrollCapture() },
             onOCR: { [weak self] in self?.finishWithOCR() },
             onPin: { [weak self] in self?.finishWithPin() },
             onSave: { [weak self] in self?.finishWithSave() },
@@ -216,7 +217,13 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         if let selID = selectedAnnotationID, !document.items.contains(where: { $0.id == selID }) {
             selectedAnnotationID = nil
         }
+        let hadSelection = toolbarState.hasSelectedAnnotation
         toolbarState.hasSelectedAnnotation = (selectedAnnotationID != nil)
+        if hadSelection != toolbarState.hasSelectedAnnotation {
+            DispatchQueue.main.async { [weak self] in
+                self?.repositionToolbar()
+            }
+        }
     }
 
     private func repositionToolbar() {
@@ -596,6 +603,12 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
+        // L -> Start Scrolling Long Screenshot directly on current selection!
+        if flags.isEmpty && event.charactersIgnoringModifiers?.lowercased() == "l" {
+            finishWithScrollCapture()
+            return
+        }
+
         // Arrow key micro-nudging
         let step: CGFloat = flags.contains(.shift) ? 10 : 1
         switch keyCode {
@@ -900,6 +913,14 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         onComplete?(.ocr(image))
+    }
+
+    private func finishWithScrollCapture() {
+        commitInlineTextIfNeeded()
+        guard selectionRect.width >= 20, selectionRect.height >= 40 else {
+            return
+        }
+        onComplete?(.scrollRegion(snapshot: snapshot, selectionRect: selectionRect))
     }
 
     // MARK: - Drawing

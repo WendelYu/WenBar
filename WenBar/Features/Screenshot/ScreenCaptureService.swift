@@ -158,7 +158,7 @@ enum ScreenCaptureService {
         config.sourceRect = localRect
         config.width = max(1, Int(round(localRect.width * scaleFactor)))
         config.height = max(1, Int(round(localRect.height * scaleFactor)))
-        config.scalesToFit = false
+        config.scalesToFit = true
         config.showsCursor = false
         config.captureResolution = .best
         config.pixelFormat = kCVPixelFormatType_32BGRA
