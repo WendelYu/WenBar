@@ -31,12 +31,28 @@ struct WenBarSwitchToggleStyle: ToggleStyle {
     }
 }
 
+enum SettingsTab: Hashable {
+    case general
+    case clockCalendar
+    case disk
+    case archive
+    case screenshotOCR
+}
+
+@MainActor
+@Observable
+final class SettingsNavigationState {
+    var selectedTab: SettingsTab = .general
+}
+
 struct SettingsView: View {
     @Bindable var settingsStore: SettingsStore
     @Bindable var clockVM: ClockViewModel
     @Bindable var calendarVM: CalendarViewModel
     @Bindable var diskManager: ExternalDriveManager
+    @Bindable var screenshotCoordinator: ScreenshotCoordinator
     @Bindable var updateService: UpdateService
+    @Bindable var navigationState: SettingsNavigationState
     let hotkeyManager: GlobalHotkeyManager
     let onApplyHotkey: () -> Void
     let onModulesChanged: () -> Void
@@ -44,27 +60,40 @@ struct SettingsView: View {
     @State private var draftTemplateName: String = ""
     @State private var editingCustomTemplateID: String?
     @State private var showingFullReleaseNotes = false
+    @State private var screenRecordingGranted: Bool = ScreenCaptureService.hasScreenRecordingPermission()
+    @State private var accessibilityGranted: Bool = AccessibilityElementInspector.isTrusted()
+    @State private var signingStatus: AppSigningStatus = CodeSigningInspector.currentAppSigningStatus()
 
     var body: some View {
-        TabView {
+        TabView(selection: $navigationState.selectedTab) {
             generalTab
+                .tag(SettingsTab.general)
                 .tabItem {
                     Label("通用", systemImage: "gearshape")
                 }
 
             clockCalendarTab
+                .tag(SettingsTab.clockCalendar)
                 .tabItem {
                     Label("时钟与日历", systemImage: "calendar.badge.clock")
                 }
 
             diskTab
+                .tag(SettingsTab.disk)
                 .tabItem {
                     Label("外接磁盘", systemImage: "externaldrive")
                 }
 
             archiveTab
+                .tag(SettingsTab.archive)
                 .tabItem {
                     Label("压缩与解压", systemImage: "archivebox")
+                }
+
+            screenshotOCRTab
+                .tag(SettingsTab.screenshotOCR)
+                .tabItem {
+                    Label("截图与 OCR", systemImage: "camera.viewfinder")
                 }
         }
         .toggleStyle(WenBarSwitchToggleStyle())
@@ -101,6 +130,13 @@ struct SettingsView: View {
                     get: { settingsStore.settings.enableArchiveTools },
                     set: {
                         settingsStore.settings.enableArchiveTools = $0
+                        onModulesChanged()
+                    }
+                ))
+                Toggle("启用截图、贴图与本地离线 OCR 文字识别", isOn: Binding(
+                    get: { settingsStore.settings.enableScreenshotOCR },
+                    set: {
+                        settingsStore.settings.enableScreenshotOCR = $0
                         onModulesChanged()
                     }
                 ))
@@ -159,6 +195,9 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("WenBar \(updateService.currentVersionDescription)")
                             .font(.subheadline.weight(.medium))
+                        Text(updateService.updateSecuritySummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                         if let msg = updateService.lastCheckMessage {
                             Text(msg)
                                 .font(.caption)
@@ -641,6 +680,351 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var screenshotOCRTab: some View {
+        Form {
+            Section("快捷入口与全局快捷键（免辅助功能权限）") {
+                Toggle("在菜单栏显示独立截图与 OCR 图标", isOn: Binding(
+                    get: { settingsStore.settings.showStandaloneScreenshotIcon },
+                    set: {
+                        settingsStore.settings.showStandaloneScreenshotIcon = $0
+                        onModulesChanged()
+                    }
+                ))
+
+                HStack {
+                    Text("区域 / 智能窗口截图")
+                    Spacer()
+                    HotkeyRecorderButton(
+                        keyCode: Binding(
+                            get: { settingsStore.settings.screenshotHotkeyKeyCode },
+                            set: {
+                                settingsStore.settings.screenshotHotkeyKeyCode = $0
+                                onApplyHotkey()
+                            }
+                        ),
+                        modifiers: Binding(
+                            get: { settingsStore.settings.screenshotHotkeyModifiers },
+                            set: {
+                                settingsStore.settings.screenshotHotkeyModifiers = $0
+                                onApplyHotkey()
+                            }
+                        )
+                    )
+                }
+
+                HStack {
+                    Text("快捷 OCR 文字识别")
+                    Spacer()
+                    HotkeyRecorderButton(
+                        keyCode: Binding(
+                            get: { settingsStore.settings.ocrHotkeyKeyCode },
+                            set: {
+                                settingsStore.settings.ocrHotkeyKeyCode = $0
+                                onApplyHotkey()
+                            }
+                        ),
+                        modifiers: Binding(
+                            get: { settingsStore.settings.ocrHotkeyModifiers },
+                            set: {
+                                settingsStore.settings.ocrHotkeyModifiers = $0
+                                onApplyHotkey()
+                            }
+                        )
+                    )
+                }
+
+                HStack {
+                    Text("贴图剪贴板 / 最近截图")
+                    Spacer()
+                    HotkeyRecorderButton(
+                        keyCode: Binding(
+                            get: { settingsStore.settings.pinClipboardHotkeyKeyCode },
+                            set: {
+                                settingsStore.settings.pinClipboardHotkeyKeyCode = $0
+                                onApplyHotkey()
+                            }
+                        ),
+                        modifiers: Binding(
+                            get: { settingsStore.settings.pinClipboardHotkeyModifiers },
+                            set: {
+                                settingsStore.settings.pinClipboardHotkeyModifiers = $0
+                                onApplyHotkey()
+                            }
+                        )
+                    )
+                }
+
+                HStack {
+                    Text("截图内支持 C 取色、O 识字、T 贴图、⌘Z 撤销、Enter 复制")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("恢复默认快捷键") {
+                        settingsStore.settings.screenshotHotkeyKeyCode = UInt32(kVK_ANSI_A)
+                        settingsStore.settings.screenshotHotkeyModifiers = UInt32(optionKey)
+                        settingsStore.settings.ocrHotkeyKeyCode = UInt32(kVK_ANSI_S)
+                        settingsStore.settings.ocrHotkeyModifiers = UInt32(optionKey)
+                        settingsStore.settings.pinClipboardHotkeyKeyCode = UInt32(kVK_ANSI_P)
+                        settingsStore.settings.pinClipboardHotkeyModifiers = UInt32(optionKey)
+                        onApplyHotkey()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section("截屏体验、色彩与美化") {
+                Toggle("框选时显示像素放大镜与 HEX 取色器", isOn: Binding(
+                    get: { settingsStore.settings.screenshotShowMagnifier },
+                    set: { settingsStore.settings.screenshotShowMagnifier = $0 }
+                ))
+
+                Picker("色彩空间（截图与取色一致）", selection: Binding(
+                    get: { settingsStore.settings.screenshotColorSpace },
+                    set: { settingsStore.settings.screenshotColorSpace = $0 }
+                )) {
+                    ForEach(ScreenshotColorSpaceOption.allCases) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+
+                Toggle("启用 UI 子控件精准吸附（可选，需辅助功能权限）", isOn: Binding(
+                    get: { settingsStore.settings.enableAXElementSnap },
+                    set: { enabled in
+                        settingsStore.settings.enableAXElementSnap = enabled
+                        if enabled && !AccessibilityElementInspector.isTrusted() {
+                            accessibilityGranted = AccessibilityElementInspector.requestPermissionAndOpenSettings()
+                        } else {
+                            accessibilityGranted = AccessibilityElementInspector.isTrusted()
+                        }
+                    }
+                ))
+
+                if settingsStore.settings.enableAXElementSnap {
+                    HStack(spacing: 8) {
+                        Image(systemName: accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(accessibilityGranted ? Color.green : Color.orange)
+                        Text(accessibilityGranted
+                             ? "辅助功能已授权：悬停可吸附子控件，按住 Option 键可临时切回整窗"
+                             : "尚未授予辅助功能权限，目前将自动回退为顶层窗口吸附")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !accessibilityGranted {
+                            Button("前往授权") {
+                                accessibilityGranted = AccessibilityElementInspector.requestPermissionAndOpenSettings()
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Toggle("截图完成时播放清脆快门提示音", isOn: Binding(
+                    get: { settingsStore.settings.screenshotPlaySound },
+                    set: { settingsStore.settings.screenshotPlaySound = $0 }
+                ))
+
+                Toggle("默认开启圆角与柔和阴影美化（可在工具栏临时切换）", isOn: Binding(
+                    get: { settingsStore.settings.screenshotRoundedShadow },
+                    set: { settingsStore.settings.screenshotRoundedShadow = $0 }
+                ))
+
+                if settingsStore.settings.screenshotRoundedShadow {
+                    HStack {
+                        Text("圆角半径：\(Int(settingsStore.settings.screenshotCornerRadius)) px")
+                        Slider(
+                            value: Binding(
+                                get: { settingsStore.settings.screenshotCornerRadius },
+                                set: { settingsStore.settings.screenshotCornerRadius = $0 }
+                            ),
+                            in: 4...28,
+                            step: 2
+                        )
+                    }
+                }
+            }
+
+            Section("导出格式与自动保存") {
+                Picker("默认图片格式", selection: Binding(
+                    get: { settingsStore.settings.screenshotFormat },
+                    set: { settingsStore.settings.screenshotFormat = $0 }
+                )) {
+                    ForEach(ScreenshotImageFormat.allCases) { fmt in
+                        Text(fmt.displayName).tag(fmt)
+                    }
+                }
+
+                if settingsStore.settings.screenshotFormat == .jpeg {
+                    HStack {
+                        Text("JPEG 质量：\(Int(round(settingsStore.settings.screenshotJPEGQuality * 100)))%")
+                        Slider(
+                            value: Binding(
+                                get: { settingsStore.settings.screenshotJPEGQuality },
+                                set: { settingsStore.settings.screenshotJPEGQuality = $0 }
+                            ),
+                            in: 0.5...1.0,
+                            step: 0.05
+                        )
+                    }
+                }
+
+                Toggle("复制截图到剪贴板时同时自动保存副本", isOn: Binding(
+                    get: { settingsStore.settings.screenshotAutoSaveOnCopy },
+                    set: { settingsStore.settings.screenshotAutoSaveOnCopy = $0 }
+                ))
+
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("默认保存目录")
+                        Text(displaySaveDirectory)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("选择目录…") {
+                        pickScreenshotDirectory()
+                    }
+                    .controlSize(.small)
+                    if !settingsStore.settings.screenshotSaveDirectory.isEmpty {
+                        Button("恢复桌面") {
+                            settingsStore.settings.screenshotSaveDirectory = ""
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("本地离线 OCR 与高级多模态引擎") {
+                Picker("优先识别语言", selection: Binding(
+                    get: { settingsStore.settings.ocrLanguagePreset },
+                    set: { settingsStore.settings.ocrLanguagePreset = $0 }
+                )) {
+                    ForEach(OCRLanguagePreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+
+                Picker("默认识别模式", selection: Binding(
+                    get: { settingsStore.settings.ocrRecognitionMode },
+                    set: { settingsStore.settings.ocrRecognitionMode = $0 }
+                )) {
+                    ForEach(OCRRecognitionMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle("小图自动 2× Lanczos 超分与锐化预处理（提升小字/暗黑模式准确率）", isOn: Binding(
+                    get: { settingsStore.settings.ocrPreprocessUpscale },
+                    set: { settingsStore.settings.ocrPreprocessUpscale = $0 }
+                ))
+
+                Toggle("识别完成后自动复制结果到剪贴板", isOn: Binding(
+                    get: { settingsStore.settings.ocrAutoCopyResult },
+                    set: { settingsStore.settings.ocrAutoCopyResult = $0 }
+                ))
+
+                Toggle("文档模式下默认智能合并同段落换行（中文无多余空格）", isOn: Binding(
+                    get: { settingsStore.settings.ocrSmartMergeLines },
+                    set: { settingsStore.settings.ocrSmartMergeLines = $0 }
+                ))
+
+                Toggle("识别完成后弹出可编辑的 OCR 结果窗口", isOn: Binding(
+                    get: { settingsStore.settings.ocrShowResultWindow },
+                    set: { settingsStore.settings.ocrShowResultWindow = $0 }
+                ))
+
+                Toggle("启用自定义 OpenAI 兼容视觉引擎（Ollama 本地模型 / 公式与复杂表格）", isOn: Binding(
+                    get: { settingsStore.settings.ocrCustomProviderEnabled },
+                    set: { settingsStore.settings.ocrCustomProviderEnabled = $0 }
+                ))
+
+                if settingsStore.settings.ocrCustomProviderEnabled {
+                    TextField("接口地址（如 http://localhost:11434/v1/chat/completions）", text: Binding(
+                        get: { settingsStore.settings.ocrCustomEndpoint },
+                        set: { settingsStore.settings.ocrCustomEndpoint = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+
+                    TextField("模型名称（如 qwen2.5vl:7b / gpt-4o-mini）", text: Binding(
+                        get: { settingsStore.settings.ocrCustomModel },
+                        set: { settingsStore.settings.ocrCustomModel = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+
+                    SecureField("API Key（本地 Ollama 可留空）", text: Binding(
+                        get: { settingsStore.settings.ocrCustomAPIKey },
+                        set: { settingsStore.settings.ocrCustomAPIKey = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            Section("系统权限与代码签名健康度") {
+                HStack(spacing: 10) {
+                    Image(systemName: screenRecordingGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(screenRecordingGranted ? Color.green : Color.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("屏幕录制权限：\(screenRecordingGranted ? "已授权" : "未授权")")
+                            .font(.subheadline.weight(.medium))
+                        Text("签名身份：\(signingStatus.shortDescription)")
+                            .font(.caption)
+                            .foregroundStyle(signingStatus.isPersistentIdentity ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.orange))
+                    }
+                    Spacer()
+                    Button("刷新") {
+                        screenRecordingGranted = ScreenCaptureService.hasScreenRecordingPermission()
+                        accessibilityGranted = AccessibilityElementInspector.isTrusted()
+                        signingStatus = CodeSigningInspector.currentAppSigningStatus()
+                    }
+                    .controlSize(.small)
+                    if !screenRecordingGranted {
+                        Button("前往授权") {
+                            ScreenCaptureService.requestScreenRecordingPermission()
+                            ScreenCaptureService.openScreenRecordingSettings()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("重置权限") {
+                            ScreenCaptureService.resetScreenCaptureTCCAndReauthorize()
+                        }
+                        .controlSize(.small)
+                        Button("立即试用") {
+                            screenshotCoordinator.startAreaScreenshot()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            screenRecordingGranted = ScreenCaptureService.hasScreenRecordingPermission()
+            accessibilityGranted = AccessibilityElementInspector.isTrusted()
+            signingStatus = CodeSigningInspector.currentAppSigningStatus()
+        }
+    }
+
+    private var displaySaveDirectory: String {
+        let custom = settingsStore.settings.screenshotSaveDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? "~/Desktop（桌面）" : custom
+    }
+
+    private func pickScreenshotDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择截图默认保存目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            settingsStore.settings.screenshotSaveDirectory = url.path
+        }
     }
 }
 

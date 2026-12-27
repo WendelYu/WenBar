@@ -4,7 +4,7 @@
 
 # WenBar
 
-**把 macOS 上最顺手的菜单栏时钟、农历老黄历、外接硬盘防污染与 Finder 右键压缩合而为一**
+**把 macOS 上最顺手的菜单栏时钟、农历老黄历、外接硬盘防污染、Finder 右键压缩与 iShot 级截图/OCR 合而为一**
 
 [![macOS](https://img.shields.io/badge/macOS-14.0%2B%20Sonoma%20%7C%2026-007AFF?style=flat-square&logo=apple&logoColor=white)](https://github.com/WendelYu/WenBar)
 [![Swift](https://img.shields.io/badge/Swift-6.0-FA7343?style=flat-square&logo=swift&logoColor=white)](https://swift.org)
@@ -54,6 +54,13 @@
 - **Windows 中文 ZIP 乱码自动修复**：自动识别未标记 UTF-8 的 `GB18030/GBK`、`Big5`、`Shift-JIS` 压缩包并转换头信息后无损解压，告别乱码。
 - **双重干净策略**：压缩包内自动排除 `.DS_Store`、`._*`、`__MACOSX`，并在压缩完成后自动清理源目录中的 `.DS_Store`（可在设置中自由开关）。
 
+### 4. iShot 风格截图、滚动长截图、桌面贴图与离线 OCR
+- **极速区域 / 智能窗口截图（`⌥ + A`）**：基于原生 `ScreenCaptureKit` 多屏并发冻屏，热键路径零等待，支持自动吸附窗口、可选按需 UI 子控件吸附（Accessibility）、像素放大镜与 sRGB / Display P3 HEX 取色（按 `C` 复制色值）。
+- **可二次编辑全套矢量标注**：支持矩形、椭圆、锥形箭头、直线、画笔、荧光笔、马赛克、文字、序号角标（1, 2, 3…）、圆角阴影美化开关，以及选中/拖动/双击文字重编/`Delete` 删除与完整撤销重做。
+- **免辅助功能滚动长截图**：框选区域后直接匀速滚轮即可实时自动拼接长图，自动识别并去除吸顶/吸底固定栏，支持一键复制、保存、贴图或长图 OCR。
+- **桌面置顶贴图（`⌥ + P`）**：截图或剪贴板图片悬浮置顶，支持拖拽、滚轮缩放（20%–400%）、`Option+滚轮` 调透明度、右键 OCR/复制/保存/阴影切换。
+- **多模式本地离线 OCR（`⌥ + S`）**：基于 Apple Vision（小图自动 2× Lanczos 超分预处理）同步识别中英日韩文字与二维码，支持**文档（智能合并段落）/ 代码（关闭语言纠错并还原缩进）/ 表格（Markdown & TSV）**模式，并支持接入自定义 OpenAI 兼容多模态引擎（如本地 Ollama）。
+
 ---
 
 ## 📦 安装与自动更新
@@ -81,6 +88,9 @@ xattr -dr com.apple.quarantine "/Applications/WenBar.app"
 | 操作 | 说明 |
 | :--- | :--- |
 | `⌥ + Space` | 全局快捷键随时唤起 / 收起日历面板（免辅助功能权限，可在设置自定义） |
+| `⌥ + A` | 全局区域 / 智能窗口截图（支持标注、取色、贴图、圆角阴影与直接 OCR） |
+| `⌥ + S` | 全局快捷 OCR 文字与二维码识别（松手即刻识别并可选自动复制） |
+| `⌥ + P` | 将剪贴板或最近截图置顶贴图到桌面 |
 | 左键点击菜单栏时间 | 打开浮动日历 / 工具 / 磁盘面板（自动留出屏幕边缘安全距离） |
 | 右键点击菜单栏图标 | 打开快捷菜单（设置 / 权限引导 / 退出） |
 | Finder 右键 → `WenBar` | 快速压缩 / 自定义加密压缩 / 智能解压 / 清理 `.DS_Store` |

@@ -14,6 +14,7 @@ struct MainPopoverView: View {
     @Bindable var calendarVM: CalendarViewModel
     @Bindable var diskManager: ExternalDriveManager
     @Bindable var archiveManager: ArchiveTaskManager
+    @Bindable var screenshotCoordinator: ScreenshotCoordinator
     @Bindable var settingsStore: SettingsStore
     @Bindable var updateService: UpdateService
 
@@ -39,6 +40,24 @@ struct MainPopoverView: View {
                 .labelsHidden()
 
                 Spacer()
+
+                if settingsStore.settings.enableScreenshotOCR {
+                    Button {
+                        screenshotCoordinator.startAreaScreenshot()
+                    } label: {
+                        Image(systemName: "camera.viewfinder")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("区域 / 窗口截图（\(GlobalHotkeyManager.describeHotkey(keyCode: settingsStore.settings.screenshotHotkeyKeyCode, modifiers: settingsStore.settings.screenshotHotkeyModifiers))）")
+
+                    Button {
+                        screenshotCoordinator.startOCRScreenshot()
+                    } label: {
+                        Image(systemName: "text.viewfinder")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("OCR 文字识别（\(GlobalHotkeyManager.describeHotkey(keyCode: settingsStore.settings.ocrHotkeyKeyCode, modifiers: settingsStore.settings.ocrHotkeyModifiers))）")
+                }
 
                 Button {
                     onOpenOnboarding()
@@ -90,6 +109,7 @@ struct MainPopoverView: View {
                 UtilitiesTabView(
                     clockVM: clockVM,
                     calendarVM: calendarVM,
+                    screenshotCoordinator: screenshotCoordinator,
                     settingsStore: settingsStore
                 )
 

@@ -45,6 +45,8 @@
 	<string>WenBar 需要读取和更新提醒事项，以便在菜单栏日历面板中展示并勾选待办。</string>
 	<key>NSRemindersUsageDescription</key>
 	<string>WenBar 需要访问系统提醒事项以展示待办事项。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>WenBar 需要屏幕录制权限以提供区域/窗口截图、标注贴图与本地离线 OCR 文字识别功能。</string>
 	<key>SUFeedURL</key>
 	<string></string>
 	<key>SUPublicEDKey</key>

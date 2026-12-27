@@ -35,6 +35,27 @@ final class UpdateService {
         "v\(currentShortVersion) (\(currentBuildNumber))"
     }
 
+    var configuredPublicEDKey: String {
+        (Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var updateSecuritySummary: String {
+        let signing = CodeSigningInspector.currentAppSigningStatus()
+        var parts: [String] = []
+        if !configuredPublicEDKey.isEmpty {
+            parts.append("Ed25519 公钥验签已启用")
+        } else {
+            parts.append("未配置 SUPublicEDKey（可运行 scripts/sign-update.sh 启用 Ed25519 验签）")
+        }
+        if signing.isPersistentIdentity {
+            parts.append("证书指纹钉扎已激活")
+        } else {
+            parts.append("当前为 Ad-Hoc 签名")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var availableRelease: GitHubRelease? {
         if case let .available(release, _) = state {
             return release
@@ -149,10 +170,52 @@ final class UpdateService {
             try fm.moveItem(at: downloadedTempURL, to: localArchiveURL)
 
             state = .installing
-            lastCheckMessage = "正在校验并安装 \(release.tagName)，软件即将自动重启…"
+            lastCheckMessage = "正在进行加密验签与完整性校验 \(release.tagName)…"
+
+            // 1. Cryptographic Ed25519 verification when SUPublicEDKey is configured in Info.plist
+            let publicEDKey = configuredPublicEDKey
+            if !publicEDKey.isEmpty {
+                let signatureBase64 = try await resolveSignatureBase64(for: asset, in: release)
+                let archiveData = try Data(contentsOf: localArchiveURL, options: .mappedIfSafe)
+                let verifyResult = UpdateSignatureVerifier.verify(
+                    data: archiveData,
+                    signatureBase64: signatureBase64 ?? "",
+                    publicKeyBase64: publicEDKey
+                )
+                switch verifyResult {
+                case .verified:
+                    break
+                case .missingSignature:
+                    throw NSError(
+                        domain: "WenBarUpdate",
+                        code: -10,
+                        userInfo: [NSLocalizedDescriptionKey: "安全拦截：该版本缺少 Ed25519 更新签名，已中止自动安装。"]
+                    )
+                case .invalidPublicKey:
+                    throw NSError(
+                        domain: "WenBarUpdate",
+                        code: -11,
+                        userInfo: [NSLocalizedDescriptionKey: "安全拦截：内置 SUPublicEDKey 格式无效。"]
+                    )
+                case .invalidSignature:
+                    throw NSError(
+                        domain: "WenBarUpdate",
+                        code: -12,
+                        userInfo: [NSLocalizedDescriptionKey: "安全拦截：更新包 Ed25519 数字签名校验失败（文件可能已被篡改）。"]
+                    )
+                case .notConfigured:
+                    break
+                }
+            }
+
+            let expectedCertFingerprint = CodeSigningInspector.leafCertificateFingerprint(for: targetAppURL)
 
             let stagedAppURL = try await Task.detached {
-                try Self.extractAndVerifyApp(archiveURL: localArchiveURL, stagingRoot: stagingRoot)
+                try Self.extractAndVerifyApp(
+                    archiveURL: localArchiveURL,
+                    stagingRoot: stagingRoot,
+                    expectedCertFingerprint: expectedCertFingerprint
+                )
             }.value
 
             let scriptContent = ReleaseUpdatePlanner.buildInstallScript(
@@ -248,7 +311,26 @@ final class UpdateService {
         }
     }
 
-    private nonisolated static func extractAndVerifyApp(archiveURL: URL, stagingRoot: URL) throws -> URL {
+    private func resolveSignatureBase64(for asset: GitHubReleaseAsset, in release: GitHubRelease) async throws -> String? {
+        if let sigAsset = UpdateSignatureVerifier.selectSignatureAsset(for: asset.name, from: release.assets) {
+            var req = URLRequest(url: sigAsset.browserDownloadURL)
+            req.setValue("WenBar-Updater", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 20
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
+            }
+        }
+        return UpdateSignatureVerifier.extractSignatureFromReleaseBody(release.body, forAssetName: asset.name)
+    }
+
+    private nonisolated static func extractAndVerifyApp(
+        archiveURL: URL,
+        stagingRoot: URL,
+        expectedCertFingerprint: String?
+    ) throws -> URL {
         let fm = FileManager.default
         let extractDir = stagingRoot.appendingPathComponent("extracted", isDirectory: true)
         try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
@@ -307,6 +389,19 @@ final class UpdateService {
         let verifyStatus = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", appURL.path])
         guard verifyStatus == 0 else {
             throw NSError(domain: "WenBarUpdate", code: -6, userInfo: [NSLocalizedDescriptionKey: "更新包代码签名完整性校验失败"])
+        }
+
+        // Enforce signing certificate continuity so persistent builds cannot be downgraded or swapped
+        // with an untrusted/different certificate (which would also wipe TCC permissions).
+        if let expected = expectedCertFingerprint {
+            let incoming = CodeSigningInspector.leafCertificateFingerprint(for: appURL)
+            guard incoming == expected else {
+                throw NSError(
+                    domain: "WenBarUpdate",
+                    code: -7,
+                    userInfo: [NSLocalizedDescriptionKey: "安全拦截：更新包的签名证书与当前应用不一致，已中止替换（防止恶意篡改或导致系统权限重置）。"]
+                )
+            }
         }
 
         return appURL

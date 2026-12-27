@@ -12,9 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var calendarVM: CalendarViewModel!
     private(set) var diskManager: ExternalDriveManager!
     private(set) var archiveManager: ArchiveTaskManager!
+    private(set) var screenshotCoordinator: ScreenshotCoordinator!
     private(set) var statusBarController: StatusBarController!
     private(set) var actionRouter: ActionRouter!
 
+    private let settingsNavigationState = SettingsNavigationState()
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var customCompressWindow: NSWindow?
@@ -38,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         diskManager = ExternalDriveManager(settingsStore: settingsStore)
         archiveManager = ArchiveTaskManager(settingsStore: settingsStore)
+        screenshotCoordinator = ScreenshotCoordinator(settingsStore: settingsStore)
 
         actionRouter = ActionRouter(
             archiveManager: archiveManager,
@@ -52,16 +55,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             calendarVM: calendarVM,
             diskManager: diskManager,
             archiveManager: archiveManager,
+            screenshotCoordinator: screenshotCoordinator,
             settingsStore: settingsStore,
             updateService: updateService,
-            onOpenSettings: { [weak self] in self?.openSettingsWindow() },
+            onOpenSettings: { [weak self] tab in self?.openSettingsWindow(tab: tab) },
             onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() },
             onQuit: { NSApp.terminate(nil) }
         )
 
+        screenshotCoordinator.onHideAppPanels = { [weak self] in
+            self?.statusBarController.closeAllPopovers() ?? false
+        }
+
         settingsStore.onSettingsChanged = { [weak self] in
             self?.clockVM.refreshScheduling()
             self?.statusBarController.rebuildStatusItems()
+            self?.registerGlobalHotkey()
         }
 
         registerGlobalHotkey()
@@ -82,15 +91,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        screenshotCoordinator?.cleanupTemporaryCache()
+    }
+
     func registerGlobalHotkey() {
-        let code = settingsStore.settings.hotkeyKeyCode
-        let mods = settingsStore.settings.hotkeyModifiers
-        hotkeyManager.register(keyCode: code, modifiers: mods) { [weak self] in
+        let s = settingsStore.settings
+        hotkeyManager.register(id: .toggleMainPopover, keyCode: s.hotkeyKeyCode, modifiers: s.hotkeyModifiers) { [weak self] in
             self?.statusBarController.toggleMainPopover()
+        }
+
+        if s.enableScreenshotOCR {
+            hotkeyManager.register(
+                id: .areaScreenshot,
+                keyCode: s.screenshotHotkeyKeyCode,
+                modifiers: s.screenshotHotkeyModifiers
+            ) { [weak self] in
+                self?.screenshotCoordinator.startAreaScreenshot()
+            }
+            hotkeyManager.register(
+                id: .ocrScreenshot,
+                keyCode: s.ocrHotkeyKeyCode,
+                modifiers: s.ocrHotkeyModifiers
+            ) { [weak self] in
+                self?.screenshotCoordinator.startOCRScreenshot()
+            }
+            hotkeyManager.register(
+                id: .pinClipboard,
+                keyCode: s.pinClipboardHotkeyKeyCode,
+                modifiers: s.pinClipboardHotkeyModifiers
+            ) { [weak self] in
+                self?.screenshotCoordinator.pinClipboardOrLastScreenshot()
+            }
+        } else {
+            hotkeyManager.unregister(id: .areaScreenshot)
+            hotkeyManager.unregister(id: .ocrScreenshot)
+            hotkeyManager.unregister(id: .pinClipboard)
         }
     }
 
-    func openSettingsWindow() {
+    func openSettingsWindow(tab: SettingsTab = .general) {
+        settingsNavigationState.selectedTab = tab
         if let settingsWindow {
             settingsWindow.orderFrontRegardless()
             settingsWindow.makeKeyAndOrderFront(nil)
@@ -103,12 +144,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             clockVM: clockVM,
             calendarVM: calendarVM,
             diskManager: diskManager,
+            screenshotCoordinator: screenshotCoordinator,
             updateService: updateService,
+            navigationState: settingsNavigationState,
             hotkeyManager: hotkeyManager,
             onApplyHotkey: { [weak self] in self?.registerGlobalHotkey() },
             onModulesChanged: { [weak self] in
                 self?.clockVM.refreshScheduling()
                 self?.statusBarController.rebuildStatusItems()
+                self?.registerGlobalHotkey()
             }
         )
 
@@ -144,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 410),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 480),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

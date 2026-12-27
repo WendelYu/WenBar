@@ -7,6 +7,8 @@ struct OnboardingView: View {
     let onDone: () -> Void
 
     @State private var finderExtensionEnabled: Bool = false
+    @State private var screenRecordingGranted: Bool = false
+    @State private var signingStatus: AppSigningStatus = CodeSigningInspector.currentAppSigningStatus()
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var isChecking = false
 
@@ -30,6 +32,22 @@ struct OnboardingView: View {
             Divider()
 
             VStack(spacing: 10) {
+                permissionRow(
+                    title: "屏幕录制权限（截图与 OCR）",
+                    subtitle: signingStatus.isPersistentIdentity
+                        ? "用于区域/窗口截图、长截图、贴图与本地离线 OCR 文字识别"
+                        : "当前为临时 Ad-Hoc 签名，若更新后权限失效可点击右侧重置授权",
+                    granted: screenRecordingGranted,
+                    actionTitle: "打开系统隐私设置",
+                    secondaryActionTitle: screenRecordingGranted && !signingStatus.isPersistentIdentity ? "重置权限" : nil,
+                    secondaryAction: {
+                        ScreenCaptureService.resetScreenCaptureTCCAndReauthorize()
+                    }
+                ) {
+                    ScreenCaptureService.requestScreenRecordingPermission()
+                    ScreenCaptureService.openScreenRecordingSettings()
+                }
+
                 permissionRow(
                     title: "Finder 右键菜单扩展",
                     subtitle: "用于提供右键压缩、解压与清理 .DS_Store 菜单",
@@ -106,6 +124,8 @@ struct OnboardingView: View {
         subtitle: String,
         granted: Bool,
         actionTitle: String,
+        secondaryActionTitle: String? = nil,
+        secondaryAction: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
@@ -122,6 +142,12 @@ struct OnboardingView: View {
             }
 
             Spacer()
+
+            if let secondaryTitle = secondaryActionTitle, let secondaryAction {
+                Button(secondaryTitle, action: secondaryAction)
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+            }
 
             if granted {
                 Text("已就绪")
@@ -142,6 +168,7 @@ struct OnboardingView: View {
         defer { isChecking = false }
 
         calendarVM.refreshAuthorizationStatus()
+        screenRecordingGranted = ScreenCaptureService.hasScreenRecordingPermission()
         notificationStatus = await NotificationService.shared.authorizationStatus()
         finderExtensionEnabled = await Task.detached {
             Self.checkFinderExtensionEnabled()

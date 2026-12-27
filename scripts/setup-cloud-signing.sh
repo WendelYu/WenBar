@@ -6,9 +6,16 @@ set -euo pipefail
 # same Designated Requirement (no repeated TCC Calendar/Reminders prompts across updates).
 #
 # Usage:
-#   bash scripts/setup-cloud-signing.sh [owner/repo]
+#   bash scripts/setup-cloud-signing.sh [owner/repo]     # Generate & upload to GitHub Secrets
+#   bash scripts/setup-cloud-signing.sh --local          # Generate & import into local login keychain
 
-REPO="${1:-WendelYu/WenBar}"
+MODE="cloud"
+REPO="WendelYu/WenBar"
+if [ "${1:-}" = "--local" ]; then
+  MODE="local"
+elif [ -n "${1:-}" ]; then
+  REPO="$1"
+fi
 CERT_CN="WenBar Code Signing"
 
 WORK_DIR="$(mktemp -d)"
@@ -49,6 +56,19 @@ openssl pkcs12 -export \
   -name "$CERT_CN" \
   -passout "pass:${P12_PASS}" \
   -out "$WORK_DIR/wenbar-signing.p12"
+
+if [ "$MODE" = "local" ]; then
+  LOGIN_KC="$HOME/Library/Keychains/login.keychain-db"
+  echo "Importing '${CERT_CN}' into local login keychain..."
+  security import "$WORK_DIR/wenbar-signing.p12" \
+    -k "$LOGIN_KC" \
+    -P "$P12_PASS" \
+    -T /usr/bin/codesign \
+    -T /usr/bin/security
+  echo "Done! Local builds via 'bash scripts/build-local.sh' will automatically sign with '${CERT_CN}'."
+  echo "Tip: Open Keychain Access -> login -> '${CERT_CN}' -> Trust -> Code Signing -> Always Trust if prompted."
+  exit 0
+fi
 
 P12_BASE64="$(base64 < "$WORK_DIR/wenbar-signing.p12" | tr -d '\n')"
 

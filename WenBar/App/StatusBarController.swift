@@ -170,6 +170,7 @@ final class FloatingPanelController: NSObject {
 final class StatusBarController: NSObject {
     private var clockStatusItem: NSStatusItem?
     private var diskStatusItem: NSStatusItem?
+    private var screenshotStatusItem: NSStatusItem?
 
     private var mainPanel: FloatingPanelController!
     private var diskPanel: FloatingPanelController?
@@ -178,10 +179,11 @@ final class StatusBarController: NSObject {
     private let calendarVM: CalendarViewModel
     private let diskManager: ExternalDriveManager
     private let archiveManager: ArchiveTaskManager
+    private let screenshotCoordinator: ScreenshotCoordinator
     private let settingsStore: SettingsStore
     private let updateService: UpdateService
 
-    private let onOpenSettings: () -> Void
+    private let onOpenSettings: (SettingsTab) -> Void
     private let onOpenOnboarding: () -> Void
     private let onQuit: () -> Void
 
@@ -193,9 +195,10 @@ final class StatusBarController: NSObject {
         calendarVM: CalendarViewModel,
         diskManager: ExternalDriveManager,
         archiveManager: ArchiveTaskManager,
+        screenshotCoordinator: ScreenshotCoordinator,
         settingsStore: SettingsStore,
         updateService: UpdateService,
-        onOpenSettings: @escaping () -> Void,
+        onOpenSettings: @escaping (SettingsTab) -> Void,
         onOpenOnboarding: @escaping () -> Void,
         onQuit: @escaping () -> Void
     ) {
@@ -203,6 +206,7 @@ final class StatusBarController: NSObject {
         self.calendarVM = calendarVM
         self.diskManager = diskManager
         self.archiveManager = archiveManager
+        self.screenshotCoordinator = screenshotCoordinator
         self.settingsStore = settingsStore
         self.updateService = updateService
         self.onOpenSettings = onOpenSettings
@@ -229,6 +233,48 @@ final class StatusBarController: NSObject {
         lastClockRenderSignature = ""
         updateClockButtonTitle()
         updateStandaloneDiskItem()
+        updateStandaloneScreenshotItem()
+    }
+
+    @discardableResult
+    func closeAllPopovers() -> Bool {
+        var didClose = false
+        if mainPanel.isShown {
+            mainPanel.close()
+            didClose = true
+        }
+        if diskPanel?.isShown == true {
+            diskPanel?.close()
+            didClose = true
+        }
+        return didClose
+    }
+
+    func updateStandaloneScreenshotItem() {
+        let shouldShow = settingsStore.settings.enableScreenshotOCR
+            && settingsStore.settings.showStandaloneScreenshotIcon
+
+        if shouldShow {
+            if screenshotStatusItem == nil {
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+                if let button = item.button {
+                    let icon = NSImage(
+                        systemSymbolName: "camera.viewfinder",
+                        accessibilityDescription: "WenBar 截图与 OCR"
+                    )
+                    icon?.isTemplate = true
+                    button.image = icon
+                    button.toolTip = "WenBar 截图与 OCR"
+                    button.target = self
+                    button.action = #selector(handleScreenshotButtonClick(_:))
+                    button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+                }
+                screenshotStatusItem = item
+            }
+        } else if let existing = screenshotStatusItem {
+            NSStatusBar.system.removeStatusItem(existing)
+            screenshotStatusItem = nil
+        }
     }
 
     func updateStandaloneDiskItem() {
@@ -309,11 +355,12 @@ final class StatusBarController: NSObject {
                 calendarVM: calendarVM,
                 diskManager: diskManager,
                 archiveManager: archiveManager,
+                screenshotCoordinator: screenshotCoordinator,
                 settingsStore: settingsStore,
                 updateService: updateService,
                 onOpenSettings: { [weak self] in
                     self?.mainPanel.close()
-                    self?.onOpenSettings()
+                    self?.onOpenSettings(.general)
                 },
                 onOpenOnboarding: { [weak self] in
                     self?.mainPanel.close()
@@ -411,6 +458,19 @@ final class StatusBarController: NSObject {
     private func showContextMenu(from button: NSStatusBarButton) {
         let menu = NSMenu()
         menu.addItem(withTitle: "打开日历面板", action: #selector(menuOpenPopover), keyEquivalent: "").target = self
+        if settingsStore.settings.enableScreenshotOCR {
+            menu.addItem(.separator())
+            let areaHint = GlobalHotkeyManager.describeHotkey(
+                keyCode: settingsStore.settings.screenshotHotkeyKeyCode,
+                modifiers: settingsStore.settings.screenshotHotkeyModifiers
+            )
+            let ocrHint = GlobalHotkeyManager.describeHotkey(
+                keyCode: settingsStore.settings.ocrHotkeyKeyCode,
+                modifiers: settingsStore.settings.ocrHotkeyModifiers
+            )
+            menu.addItem(withTitle: "区域 / 窗口截图  (\(areaHint))", action: #selector(menuAreaScreenshot), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "OCR 文字识别  (\(ocrHint))", action: #selector(menuOCRScreenshot), keyEquivalent: "").target = self
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "权限检查与引导…", action: #selector(menuOpenOnboarding), keyEquivalent: "").target = self
@@ -419,8 +479,91 @@ final class StatusBarController: NSObject {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
     }
 
+    @objc private func handleScreenshotButtonClick(_ sender: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseDown {
+            showContextMenu(from: sender)
+            return
+        }
+        showScreenshotMenu(from: sender)
+    }
+
+    private func showScreenshotMenu(from button: NSStatusBarButton) {
+        let s = settingsStore.settings
+        let areaHint = GlobalHotkeyManager.describeHotkey(keyCode: s.screenshotHotkeyKeyCode, modifiers: s.screenshotHotkeyModifiers)
+        let ocrHint = GlobalHotkeyManager.describeHotkey(keyCode: s.ocrHotkeyKeyCode, modifiers: s.ocrHotkeyModifiers)
+        let pinHint = GlobalHotkeyManager.describeHotkey(keyCode: s.pinClipboardHotkeyKeyCode, modifiers: s.pinClipboardHotkeyModifiers)
+
+        let menu = NSMenu()
+
+        let areaItem = menu.addItem(withTitle: "区域 / 窗口截图  \(areaHint)", action: #selector(menuAreaScreenshot), keyEquivalent: "")
+        areaItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
+        areaItem.target = self
+
+        let ocrItem = menu.addItem(withTitle: "OCR 文字识别  \(ocrHint)", action: #selector(menuOCRScreenshot), keyEquivalent: "")
+        ocrItem.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
+        ocrItem.target = self
+
+        let scrollItem = menu.addItem(withTitle: "滚动长截图（免辅助功能）", action: #selector(menuScrollScreenshot), keyEquivalent: "")
+        scrollItem.image = NSImage(systemSymbolName: "arrow.up.and.down.text.horizontal", accessibilityDescription: nil)
+        scrollItem.target = self
+
+        let fullItem = menu.addItem(withTitle: "截取当前全屏", action: #selector(menuFullScreenScreenshot), keyEquivalent: "")
+        fullItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+        fullItem.target = self
+
+        let delay3Item = menu.addItem(withTitle: "延时 3 秒截图", action: #selector(menuDelayed3sScreenshot), keyEquivalent: "")
+        delay3Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        delay3Item.target = self
+
+        let delay5Item = menu.addItem(withTitle: "延时 5 秒截图", action: #selector(menuDelayed5sScreenshot), keyEquivalent: "")
+        delay5Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        delay5Item.target = self
+
+        menu.addItem(.separator())
+
+        let pinItem = menu.addItem(withTitle: "贴图剪贴板图片  \(pinHint)", action: #selector(menuPinClipboard), keyEquivalent: "")
+        pinItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
+        pinItem.target = self
+
+        let clipOCRItem = menu.addItem(withTitle: "识别剪贴板图片文字", action: #selector(menuOCRClipboard), keyEquivalent: "")
+        clipOCRItem.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
+        clipOCRItem.target = self
+
+        let fileOCRItem = menu.addItem(withTitle: "从图片文件识别文字…", action: #selector(menuOCRFile), keyEquivalent: "")
+        fileOCRItem.image = NSImage(systemSymbolName: "photo.badge.magnifyingglass", accessibilityDescription: nil)
+        fileOCRItem.target = self
+
+        if screenshotCoordinator.activePinCount > 0 {
+            menu.addItem(.separator())
+            let closePins = menu.addItem(
+                withTitle: "关闭全部贴图 (\(screenshotCoordinator.activePinCount))",
+                action: #selector(menuCloseAllPins),
+                keyEquivalent: ""
+            )
+            closePins.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+            closePins.target = self
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "截图与 OCR 设置…", action: #selector(menuOpenScreenshotSettings), keyEquivalent: ",").target = self
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    @objc private func menuAreaScreenshot() { screenshotCoordinator.startAreaScreenshot() }
+    @objc private func menuOCRScreenshot() { screenshotCoordinator.startOCRScreenshot() }
+    @objc private func menuScrollScreenshot() { screenshotCoordinator.startScrollScreenshot() }
+    @objc private func menuFullScreenScreenshot() { screenshotCoordinator.captureFullScreen() }
+    @objc private func menuDelayed3sScreenshot() { screenshotCoordinator.startDelayedScreenshot(seconds: 3) }
+    @objc private func menuDelayed5sScreenshot() { screenshotCoordinator.startDelayedScreenshot(seconds: 5) }
+    @objc private func menuPinClipboard() { screenshotCoordinator.pinClipboardOrLastScreenshot() }
+    @objc private func menuOCRClipboard() { screenshotCoordinator.ocrClipboardImage() }
+    @objc private func menuOCRFile() { screenshotCoordinator.ocrImageFile() }
+    @objc private func menuCloseAllPins() { screenshotCoordinator.closeAllPins() }
+
     @objc private func menuOpenPopover() { toggleMainPopover() }
-    @objc private func menuOpenSettings() { onOpenSettings() }
+    @objc private func menuOpenSettings() { onOpenSettings(.general) }
+    @objc private func menuOpenScreenshotSettings() { onOpenSettings(.screenshotOCR) }
     @objc private func menuOpenOnboarding() { onOpenOnboarding() }
     @objc private func menuQuit() { onQuit() }
 }

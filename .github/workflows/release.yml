@@ -62,6 +62,16 @@ jobs:
           BUILD_NUMBER="${BUILD_NUMBER:-${{ github.run_number }}}"
           BUILD_NUMBER="$BUILD_NUMBER" bash scripts/package-dmg.sh "$CLEAN_VERSION"
 
+      - name: Sign release archives with Ed25519 (optional)
+        env:
+          ED25519_PRIVATE_KEY: ${{ secrets.ED25519_PRIVATE_KEY }}
+        run: |
+          if [ -n "$ED25519_PRIVATE_KEY" ]; then
+            for f in dist/WenBar-*.zip dist/WenBar-*.dmg; do
+              [ -f "$f" ] && bash scripts/sign-update.sh sign "$ED25519_PRIVATE_KEY" "$f"
+            done
+          fi
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -69,6 +79,8 @@ jobs:
           files: |
             dist/WenBar-*.dmg
             dist/WenBar-*.zip
+            dist/WenBar-*.sig
+          fail_on_unmatched_files: false
           generate_release_notes: true
           body: |
             ### 📦 安装与首次打开必读
@@ -80,5 +92,5 @@ jobs:
             xattr -dr com.apple.quarantine "/Applications/WenBar.app"
             ```
 
-            3. 首次启动请按引导页提示开启 **Finder 扩展**（系统设置 → 登录项与扩展 → Finder 扩展 → 勾选 **WenBarFinderSync**）及日历/提醒事项/通知权限。
+            3. 首次启动请按引导页提示开启 **屏幕录制权限**（用于截图、滚动长截图与离线 OCR）、**Finder 扩展**（系统设置 → 登录项与扩展 → Finder 扩展 → 勾选 **WenBarFinderSync**）及日历/提醒事项/通知权限。
             4. **后续更新免折腾**：安装到 `/Applications` 后，以后每次发布新版本直接在软件内点击 **「检查更新 → 下载并安装重启」** 即可自动更新并清除隔离属性，无需再次手动下载或敲命令。
