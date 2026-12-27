@@ -34,8 +34,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.wenbar.app
         INFOPLIST_FILE: WenBar/Info.plist
         CODE_SIGN_ENTITLEMENTS: WenBar/WenBar.entitlements
-        MARKETING_VERSION: "1.0.6"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "8"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       configs:
         Debug:
@@ -47,8 +47,12 @@ targets:
       - target: WenBarFinderSync
         embed: true
       - sdk: Carbon.framework
+      - sdk: CoreImage.framework
       - sdk: DiskArbitration.framework
       - sdk: EventKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: Vision.framework
   WenBarFinderSync:
     type: app-extension
     platform: macOS
@@ -62,8 +66,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.wenbar.app.FinderSync
         INFOPLIST_FILE: WenBarFinderSync/Info.plist
         CODE_SIGN_ENTITLEMENTS: WenBarFinderSync/WenBarFinderSync.entitlements
-        MARKETING_VERSION: "1.0.6"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "8"
         SKIP_INSTALL: YES
     dependencies:
       - package: WenBarCore
