@@ -4,6 +4,87 @@ import ImageIO
 import UniformTypeIdentifiers
 import WenBarCore
 
+/// Thread-safe, strongly retained cache for AppKit `NSFont` instances.
+///
+/// Avoids calling `NSFont.monospacedSystemFont(ofSize:weight:)` (and other font factories)
+/// repeatedly inside hot `NSView.draw(_:)` paths. On macOS 26 (AppKit / UIFoundation / CoreText),
+/// repeated calls to `+[NSFont monospacedSystemFontOfSize:weight:]` during layer-backed redraws
+/// can race with `com.apple.CoreText.InitShapingGlyphs` and return a raw `NULL` (`0x0`) pointer
+/// despite its non-optional Obj-C header, causing `CoreText` (`TAttributes::ApplyFont` ->
+/// `CFDictionaryCreateMutableCopy`) to abort with `NSInvalidArgumentException`.
+enum SafeAppKitFont {
+    private struct CacheKey: Hashable {
+        enum Kind: UInt8, Hashable {
+            case system
+            case monospaced
+            case monospacedDigit
+        }
+        let kind: Kind
+        let sizeTenths: Int
+        let weightThousandths: Int
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var cache: [CacheKey: NSFont] = [:]
+
+    static func system(ofSize size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        cached(kind: .system, size: size, weight: weight) {
+            NSFont.systemFont(ofSize: size, weight: weight)
+        }
+    }
+
+    static func monospaced(ofSize size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        cached(kind: .monospaced, size: size, weight: weight) {
+            // Derive `.AppleSystemUIFontMonospaced` via genuinely optional `NSFontDescriptor` APIs
+            // instead of `+[NSFont monospacedSystemFontOfSize:weight:]`, with explicit fallbacks.
+            let base = NSFont.systemFont(ofSize: size, weight: weight)
+            if let desc = base.fontDescriptor.withDesign(.monospaced),
+               let font = NSFont(descriptor: desc, size: size) {
+                return font
+            }
+            let fallbackName = weight.rawValue >= NSFont.Weight.semibold.rawValue ? "Menlo-Bold" : "Menlo-Regular"
+            return NSFont(name: fallbackName, size: size)
+                ?? NSFont.userFixedPitchFont(ofSize: size)
+                ?? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        }
+    }
+
+    static func monospacedDigit(ofSize size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        cached(kind: .monospacedDigit, size: size, weight: weight) {
+            NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        }
+    }
+
+    private static func cached(
+        kind: CacheKey.Kind,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        builder: () -> NSFont
+    ) -> NSFont {
+        let key = CacheKey(
+            kind: kind,
+            sizeTenths: Int((size * 10).rounded()),
+            weightThousandths: Int((weight.rawValue * 1000).rounded())
+        )
+        lock.lock()
+        if let existing = cache[key] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let created = builder()
+        lock.lock()
+        if let existing = cache[key] {
+            lock.unlock()
+            return existing
+        }
+        cache[key] = created
+        lock.unlock()
+        return created
+    }
+}
+
 /// Shared high-DPI drawing, mosaic generation, pixel sampling, and export renderer.
 enum ScreenshotRenderer {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -355,7 +436,7 @@ enum ScreenshotRenderer {
         shadow.shadowBlurRadius = 3.0
 
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .font: SafeAppKitFont.system(ofSize: fontSize, weight: .semibold),
             .foregroundColor: color,
             .shadow: shadow
         ]
@@ -391,7 +472,7 @@ enum ScreenshotRenderer {
         defer { NSGraphicsContext.restoreGraphicsState() }
 
         let label = "\(number)"
-        let font = NSFont.systemFont(ofSize: radius * 1.15, weight: .bold)
+        let font = SafeAppKitFont.system(ofSize: radius * 1.15, weight: .bold)
         let textColor: NSColor = {
             if let comps = color.components, comps.count >= 3 {
                 let lum = 0.299 * comps[0] + 0.587 * comps[1] + 0.114 * comps[2]

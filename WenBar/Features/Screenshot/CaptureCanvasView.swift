@@ -72,6 +72,25 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     private let handleSize: CGFloat = 8
     private let handleHitRadius: CGFloat = 10
 
+    // Pre-cached text attribute dictionaries so hot 120Hz `draw(_:)` redraws never recreate
+    // `NSFont` instances or trigger AppKit/CoreText font cache races on macOS 26.
+    private static let infoPillAttributes: [NSAttributedString.Key: Any] = [
+        .font: SafeAppKitFont.monospacedDigit(ofSize: 11.5, weight: .medium),
+        .foregroundColor: NSColor.white
+    ]
+    private static let guideBannerAttributes: [NSAttributedString.Key: Any] = [
+        .font: SafeAppKitFont.system(ofSize: 12.5, weight: .medium),
+        .foregroundColor: NSColor.white
+    ]
+    private static let loupeHexAttributes: [NSAttributedString.Key: Any] = [
+        .font: SafeAppKitFont.monospaced(ofSize: 11, weight: .semibold),
+        .foregroundColor: NSColor.white
+    ]
+    private static let loupeSubAttributes: [NSAttributedString.Key: Any] = [
+        .font: SafeAppKitFont.monospacedDigit(ofSize: 10, weight: .regular),
+        .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+    ]
+
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -758,7 +777,7 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         let fontSize = CGFloat(sizePreset.fontSize)
         let maxW = max(140, min(360, selectionRect.maxX - pt.x - 8))
         let field = NSTextField(frame: CGRect(x: pt.x, y: pt.y - 2, width: maxW, height: fontSize + 12))
-        field.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        field.font = SafeAppKitFont.system(ofSize: fontSize, weight: .semibold)
         field.textColor = NSColor(red: color.r, green: color.g, blue: color.b, alpha: 1.0)
         field.backgroundColor = NSColor.black.withAlphaComponent(0.38)
         field.drawsBackground = true
@@ -1084,10 +1103,7 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func drawInfoPill(text: String, anchoredAbove rect: CGRect, in ctx: CGContext) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
-            .foregroundColor: NSColor.white
-        ]
+        let attrs = Self.infoPillAttributes
         let textSize = (text as NSString).size(withAttributes: attrs)
         let padX: CGFloat = 9
         let padY: CGFloat = 4
@@ -1116,10 +1132,7 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func drawTopGuideBanner(text: String, in ctx: CGContext) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-            .foregroundColor: NSColor.white
-        ]
+        let attrs = Self.guideBannerAttributes
         let size = (text as NSString).size(withAttributes: attrs)
         let pillW = size.width + 24
         let pillH = size.height + 12
@@ -1230,18 +1243,16 @@ final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         ctx.addPath(swatchPath)
         ctx.strokePath()
 
-        let hexAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        ("\(hex) \(colorSpaceOption.shortTag)" as NSString).draw(at: CGPoint(x: swatchRect.maxX + 6, y: footerRect.minY + 9), withAttributes: hexAttrs)
+        ("\(hex) \(colorSpaceOption.shortTag)" as NSString).draw(
+            at: CGPoint(x: swatchRect.maxX + 6, y: footerRect.minY + 9),
+            withAttributes: Self.loupeHexAttributes
+        )
 
         let coordText = "(\(Int(round(pt.x))), \(Int(round(pt.y)))) · 按 C 取色"
-        let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.72)
-        ]
-        (coordText as NSString).draw(at: CGPoint(x: footerRect.minX + 10, y: footerRect.minY + 30), withAttributes: subAttrs)
+        (coordText as NSString).draw(
+            at: CGPoint(x: footerRect.minX + 10, y: footerRect.minY + 30),
+            withAttributes: Self.loupeSubAttributes
+        )
 
         ctx.restoreGState()
 

@@ -290,7 +290,7 @@ final class PinImageWindowController: Identifiable {
         ])
         self.miniControlsHost = host
 
-        badgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        badgeLabel.font = SafeAppKitFont.monospacedDigit(ofSize: 12, weight: .semibold)
         badgeLabel.textColor = .white
         badgeLabel.alignment = .center
         badgeLabel.wantsLayer = true

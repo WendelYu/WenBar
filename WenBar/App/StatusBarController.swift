@@ -410,8 +410,8 @@ final class StatusBarController: NSObject {
         let effectiveSize = isTwoLine ? max(9.5, baseSize - 3.5) : baseSize
         let nsWeight = mapFontWeight(settings.clockFontWeight)
         let font = settings.clockUseMonospacedDigits
-            ? NSFont.monospacedDigitSystemFont(ofSize: effectiveSize, weight: nsWeight)
-            : NSFont.systemFont(ofSize: effectiveSize, weight: nsWeight)
+            ? SafeAppKitFont.monospacedDigit(ofSize: effectiveSize, weight: nsWeight)
+            : SafeAppKitFont.system(ofSize: effectiveSize, weight: nsWeight)
 
         let paragraph = NSMutableParagraphStyle()
         if isTwoLine {
